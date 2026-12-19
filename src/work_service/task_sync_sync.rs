@@ -30,7 +30,10 @@ use super::{
 };
 use crate::{
     WorkId,
-    storage::{FolderExportConfirmation, FolderSource, TaskSyncTaskResult, TaskSyncTaskStatus},
+    storage::{
+        CompletedTaskConflictKind, FolderExportConfirmation, FolderSource, TaskSyncTaskResult,
+        TaskSyncTaskStatus,
+    },
     task_sync::{
         ProjectDocument, TaskSyncRefusal,
         data_worktree::{
@@ -42,7 +45,7 @@ use crate::{
             is_ancestor_in, replace_tree_envelope_in, resolve_ref_oid, resolve_sync_repository,
         },
         directory,
-        folder_plan::{TaskField, same_open_planning_except_title},
+        folder_plan::same_open_planning_except_title,
         folder_resolution::{PendingPlanning, ReleasedTask, TaskComparisonOutput, TaskTextOverlap},
         git::{self, TaskLink, TaskLinks, ordinary},
         memories::{ImportOutcome, KeyImportResult, WithheldKey},
@@ -182,9 +185,9 @@ fn private_sync_error(
     // cause chain to an error that will be rendered on the terminal.
     if let Some(refusal) = error.downcast_ref::<CompletionImportRefusal>() {
         if error.is::<ChoiceGitVersion>() {
-            return anyhow::Error::new(*refusal).context(ChoiceGitVersion);
+            return anyhow::Error::new(refusal.clone()).context(ChoiceGitVersion);
         }
-        anyhow::Error::msg(message).context(*refusal)
+        anyhow::Error::msg(message).context(refusal.clone())
     } else if let Some(crate::storage::StoreError::TaskSyncRefused { refusal, .. }) =
         error.downcast_ref()
     {
@@ -330,6 +333,12 @@ pub(super) struct HeldOperands {
     // replacing unpublished SQLite planning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     private: Option<PrivateComparison>,
+}
+
+impl HeldOperands {
+    pub(super) fn held_tasks(&self) -> Option<&BTreeSet<WorkId>> {
+        self.private.as_ref().map(|private| &private.held_tasks)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -988,11 +997,19 @@ impl fmt::Display for FolderGitConflict {
         let resolve_cmd = self.state.resolve_command(false);
         let abort_keep_cmd = self.state.abort_command(false);
         let abort_discard_cmd = self.state.abort_command(true);
-        if let Some(refusal) = self.completion_refusal() {
+        if let Some(refusal) = self.completion_refusal()
+            && !self.has_other_conflicts()
+        {
+            write!(formatter, "sync refused {}", refusal.format_task_fields())?;
+            let task_noun =
+                if refusal.additional_tasks.is_empty() && refusal.other_blocking_tasks.is_empty() {
+                    "that task"
+                } else {
+                    "the reported tasks"
+                };
             return write!(
                 formatter,
-                "sync refused task={} stage={} code=unsupported_fields field=completion. Edit that task under {dir} and resume with `{resolve_cmd}`. To cancel, keep your edits with `{abort_keep_cmd}` or discard them with `{abort_discard_cmd}`.",
-                refusal.task.0, refusal.stage,
+                ". Edit {task_noun} under {dir} and resume with `{resolve_cmd}`. To cancel, keep your edits with `{abort_keep_cmd}` or discard them with `{abort_discard_cmd}`."
             );
         }
         if let Some(detail) = &self.validation_detail {
@@ -1017,6 +1034,9 @@ impl fmt::Display for FolderGitConflict {
                 self.state.conflicted_path_count
             )?;
         }
+        if let Some(refusal) = self.completion_refusal() {
+            write!(formatter, "; sync refused {}", refusal.format_task_fields())?;
+        }
         Ok(())
     }
 }
@@ -1029,21 +1049,75 @@ impl FolderGitConflict {
         &self.prior_imports
     }
 
-    /// A completion-field refusal recorded when opening this conflict.
+    /// Whether this conflict also has real Git text conflicts, held edits, or
+    /// another non-completion validation failure that must be reported
+    /// alongside any completed-task refusal.
+    #[must_use]
+    pub fn has_other_conflicts(&self) -> bool {
+        self.state.opening.held.is_some()
+            || self
+                .state
+                .comparison
+                .as_ref()
+                .is_some_and(|c| c.validation_base.is_none() || c.other_validation_failure)
+    }
+
+    /// A completed-task completion or acceptance refusal recorded when opening
+    /// or reclassifying this conflict.
     #[must_use]
     pub fn completion_refusal(&self) -> Option<CompletionImportRefusal> {
-        self.state.comparison.as_ref().and_then(|comparison| {
-            comparison
-                .unsupported_completion_task
-                .map(|task| CompletionImportRefusal {
-                    task,
-                    stage: if self.state.fast_forward_refusal() {
-                        CompletionImportStage::FastForward
-                    } else {
-                        CompletionImportStage::Merge
-                    },
-                    other_unapplied_tasks: comparison.other_unapplied_tasks.unwrap_or_default(),
-                })
+        let comparison = self.state.comparison.as_ref()?;
+        let stage = if self.state.fast_forward_refusal() {
+            CompletionImportStage::FastForward
+        } else {
+            CompletionImportStage::Merge
+        };
+        if let Some(task) = comparison.unsupported_completion_task {
+            let kind = comparison
+                .completed_acceptance_tasks
+                .get(&task)
+                .map_or(CompletedTaskConflictKind::Completion, |acc| {
+                    acc.with_completion()
+                });
+            let mut extra_map: BTreeMap<WorkId, CompletedTaskConflictKind> = BTreeMap::new();
+            for &id in &comparison.additional_completion_tasks {
+                if id != task {
+                    extra_map.insert(id, CompletedTaskConflictKind::Completion);
+                }
+            }
+            for (&id, &acc) in &comparison.completed_acceptance_tasks {
+                if id == task {
+                    continue;
+                }
+                extra_map
+                    .entry(id)
+                    .and_modify(|existing| *existing = acc.with_completion())
+                    .or_insert(acc);
+            }
+            let additional_tasks = extra_map.into_iter().collect();
+            return Some(CompletionImportRefusal {
+                task,
+                kind,
+                additional_tasks,
+                stage,
+                other_unapplied_tasks: comparison.other_unapplied_tasks.unwrap_or_default(),
+                other_blocking_tasks: comparison.other_blocking_tasks.clone(),
+                other_blocker_details: comparison.other_blocker_details.clone(),
+                memory_blocked: false,
+            });
+        }
+        let mut iter = comparison.completed_acceptance_tasks.iter();
+        let (&task, &kind) = iter.next()?;
+        let additional_tasks = iter.map(|(&id, &kind)| (id, kind)).collect();
+        Some(CompletionImportRefusal {
+            task,
+            kind,
+            additional_tasks,
+            stage,
+            other_unapplied_tasks: comparison.other_unapplied_tasks.unwrap_or_default(),
+            other_blocking_tasks: comparison.other_blocking_tasks.clone(),
+            other_blocker_details: comparison.other_blocker_details.clone(),
+            memory_blocked: false,
         })
     }
 
@@ -1651,8 +1725,13 @@ impl LocalWorkService {
                 let abort_discard_cmd = state.abort_command(true);
                 if let Some(comparison) = &state.comparison {
                     let (tasks, validation_detail) = Box::pin(retry_comparison(
-                        &code_checkout, &common_git_dir, state, comparison,
-                    )).await.with_context(|| format!(
+                        &code_checkout,
+                        &common_git_dir,
+                        state,
+                        comparison,
+                    ))
+                    .await
+                    .with_context(|| format!(
                         "could not reconstruct isolated sync conflict {}. Keep the edited files and retry or cancel with {abort_keep_cmd}",
                         state.conflict_id
                     ))?;
@@ -1850,7 +1929,8 @@ impl LocalWorkService {
                     .as_ref()
                     .and_then(|c| c.validation_base.as_deref())
                     .context("missing agreed versions for held tasks")?;
-                let released = held.private.as_ref().map_or(&decisions, |p| &p.held_tasks);
+                let released_owned = held_task_ids(&state, &decisions);
+                let released = &released_owned;
                 let read = |commit, ids: &BTreeSet<WorkId>| {
                     git::read_tasks_at(
                         &code_checkout,
@@ -1909,16 +1989,26 @@ impl LocalWorkService {
                 // context. Those rows carry no explicit choice unless
                 // edited. Keep real Git conflicts and released overlaps
                 // fenced, including when both kinds share an editor.
+                let refused_completions = state.refused_completions();
+                let refused_acceptance = state.refused_completed_acceptance();
+                let is_refused_acceptance = |id: &WorkId| {
+                    refused_acceptance
+                        .as_ref()
+                        .is_some_and(|map| map.contains_key(id))
+                };
                 let validation_row = |id: &WorkId| match &state.opening.held {
                     None => {
-                        state.refused_completion() != Some(*id)
+                        !refused_completions.contains(id)
+                            && !is_refused_acceptance(id)
                             && state
                                 .comparison
                                 .as_ref()
                                 .is_some_and(|c| c.validation_base.is_some())
                     }
                     Some(held) => held.private.as_ref().is_some_and(|private| {
-                        private.validation_base.is_some() && !private.held_tasks.contains(id)
+                        private.validation_base.is_some()
+                            && !private.held_tasks.contains(id)
+                            && !is_refused_acceptance(id)
                     }),
                 };
                 automatic_peer.extend(pending.iter().copied().filter(|id| {
@@ -2194,6 +2284,7 @@ impl LocalWorkService {
                                                 CompletionImportStage::Resolution,
                                                 &rejected,
                                                 &outcome.result.tasks,
+                                                memory_refused(&outcome.memories),
                                                 message,
                                             ).context(issue));
                                         }
@@ -4736,6 +4827,7 @@ impl LocalWorkService {
                         CompletionImportStage::FastForward,
                         &fast_forward_rejected,
                         &outcome.result.tasks,
+                        memory_refused(&outcome.memories),
                         message,
                     ));
                 }
@@ -4913,6 +5005,7 @@ impl LocalWorkService {
                         CompletionImportStage::Merge,
                         &rejected_tasks,
                         &outcome.result.tasks,
+                        memory_refused(&outcome.memories),
                         message,
                     ));
                 }
@@ -5086,12 +5179,16 @@ impl LocalWorkService {
             let imported_held = match admission {
                 Ok(held) => held,
                 Err(error) => {
-                    // A saved publication intent keeps strict mode active
-                    // even when the retry omits --require-full-apply.
+                    // A saved publication intent keeps strict mode active even
+                    // when the retry omits --require-full-apply. Completion-only
+                    // refusals remain hard errors under the guard (preserving
+                    // existing strict completion refusal behavior), while any
+                    // refusal involving completed-task acceptance opens the
+                    // isolated conflict editor so resolve/resume can settle it.
                     let Some(refusal) =
-                        error.downcast_ref::<CompletionImportRefusal>().filter(|_| {
-                            progress.guard.is_none()
-                                && matches!(merge_basis, MergeBasis::Ordinary { .. })
+                        error.downcast_ref::<CompletionImportRefusal>().filter(|r| {
+                            matches!(merge_basis, MergeBasis::Ordinary { .. })
+                                && (r.has_completed_acceptance() || progress.guard.is_none())
                         })
                     else {
                         return Err(error);
@@ -5099,26 +5196,41 @@ impl LocalWorkService {
                     // The import rolled back. Keep the actual ancestor and
                     // descendant as operands, including when the user later
                     // selects an exact copy of the incoming tree.
-                    let id = refusal.task;
-                    let tasks = fast_forward_inputs(
+                    let mut ff_ids = refusal.all_task_ids();
+                    ff_ids.extend(refusal.other_blocking_tasks.iter().copied());
+                    let mut tasks = fast_forward_inputs(
                         code_checkout,
                         &self.project_id,
                         sync_tip,
                         incoming,
-                        id,
+                        &ff_ids,
                     )?;
-                    let Some(pair) = tasks.first().and_then(|row| row.parent_text(id)) else {
-                        return Err(error);
-                    };
-                    if !super::task_sync_completion::competing_completions(pair)? {
-                        return Err(error);
+                    let mut completion_ids = refusal.additional_completion_tasks();
+                    if refusal.kind.is_completion() {
+                        completion_ids.insert(refusal.task);
                     }
-                    if let Err(version) = require_sync_git_version(code_checkout).await {
-                        if version.is::<OldSyncGit>() {
-                            return Err(error.context(ChoiceGitVersion));
+                    if !completion_ids.is_empty() {
+                        let parent_texts = git::GitTaskConflict::parent_text_by_task(&tasks);
+                        for id in completion_ids {
+                            let Some(&pair) = parent_texts.get(&id) else {
+                                return Err(error);
+                            };
+                            if !super::task_sync_completion::competing_completions(pair)? {
+                                return Err(error);
+                            }
                         }
-                        return Err(version);
+                        if let Err(version) = require_sync_git_version(code_checkout).await {
+                            if version.is::<OldSyncGit>() {
+                                return Err(error.context(ChoiceGitVersion));
+                            }
+                            return Err(version);
+                        }
                     }
+                    git::GitTaskConflict::annotate_completed_and_other_refusals(
+                        &mut tasks,
+                        &refusal.kind_map(),
+                        &refusal.other_blocker_details,
+                    );
                     let shallow = read_repo_shallow_bytes(common_git_dir)?;
                     let opened = Box::pin(open_isolated_conflict(
                         code_checkout,
@@ -5143,6 +5255,7 @@ impl LocalWorkService {
                         shallow.as_deref(),
                     ))
                     .await?;
+                    merge_opened_acceptance_rows(&mut tasks, opened.tasks, &opened.state);
                     return Err(FolderGitConflict {
                         state: opened.state,
                         prior_imports: CommittedSyncImports::default(),
@@ -5873,9 +5986,17 @@ impl fmt::Display for UnappliedOutcomeReason<'_> {
         match self {
             Self::Memory(reason) => formatter.write_str(reason),
             Self::Task(task) => match (task.reason.as_deref(), task.detail.as_deref()) {
-                (Some(reason), Some(detail)) => write!(formatter, "{reason}: {detail}"),
-                (Some(text), None) | (None, Some(text)) => formatter.write_str(text),
-                (None, None) => formatter.write_str("invalid task or memory state"),
+                (Some(reason), Some(detail)) => {
+                    write!(formatter, "task {}: {reason}: {detail}", task.task.0)
+                }
+                (Some(text), None) | (None, Some(text)) => {
+                    write!(formatter, "task {}: {text}", task.task.0)
+                }
+                (None, None) => write!(
+                    formatter,
+                    "task {}: invalid task or memory state",
+                    task.task.0
+                ),
             },
             Self::Unknown => formatter.write_str("invalid task or memory state"),
         }
@@ -5899,16 +6020,85 @@ impl fmt::Display for CompletionImportStage {
     }
 }
 
-/// A completion change refused before the candidate import and ref advance.
-#[derive(Clone, Copy, Debug, thiserror::Error)]
-#[error("task {} refused during {stage}: unsupported_fields (completion)", .task.0)]
+/// A completed-task completion or acceptance/bindings change refused before
+/// the candidate import and ref advance.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error(
+    "task {} refused during {stage}: {} ({})",
+    .task.0,
+    .kind.code(),
+    .kind.field_label()
+)]
 pub struct CompletionImportRefusal {
     pub task: WorkId,
+    pub kind: CompletedTaskConflictKind,
+    pub additional_tasks: Vec<(WorkId, CompletedTaskConflictKind)>,
     pub stage: CompletionImportStage,
     pub other_unapplied_tasks: usize,
+    pub other_blocking_tasks: BTreeSet<WorkId>,
+    pub other_blocker_details: BTreeMap<WorkId, crate::storage::TaskSyncBlockerDetail>,
+    pub memory_blocked: bool,
 }
 
 impl CompletionImportRefusal {
+    /// Metadata-only `task=... stage=... code=... field=...` summary shared by
+    /// both `FolderGitConflict` and direct `CompletionImportRefusal` CLI
+    /// renderers so combined labels and `other_blockers` never drift.
+    #[must_use]
+    pub fn format_task_fields(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let (code, field) = git::GitTaskConflict::combine_refusal_labels(
+            self.kind,
+            self.other_blocker_details.get(&self.task),
+        );
+        let _ = write!(
+            out,
+            "task={} stage={} code={} field={}",
+            self.task.0, self.stage, code, field,
+        );
+        let mut printed_ids = BTreeSet::from([self.task]);
+        if !self.additional_tasks.is_empty() {
+            out.push_str(" additional_tasks=");
+            for (index, (id, kind)) in self.additional_tasks.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                printed_ids.insert(*id);
+                let (add_code, add_field) = git::GitTaskConflict::combine_refusal_labels(
+                    *kind,
+                    self.other_blocker_details.get(id),
+                );
+                let _ = write!(out, "{}({}:{})", id.0, add_code, add_field);
+            }
+        }
+        let extra_blockers: Vec<_> = self
+            .other_blocker_details
+            .iter()
+            .filter(|(id, _)| !printed_ids.contains(id))
+            .collect();
+        if !extra_blockers.is_empty() {
+            out.push_str(" other_blockers=");
+            for (index, (id, detail)) in extra_blockers.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                if let Some(field) = &detail.field {
+                    let _ = write!(out, "{}({}:{field})", id.0, detail.reason);
+                } else {
+                    let _ = write!(out, "{}({})", id.0, detail.reason);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether admission also failed on at least one non-typed task blocker or
+    /// memory refusal alongside the typed completed-task refusal(s).
+    #[must_use]
+    pub(super) fn has_other_blockers(&self) -> bool {
+        self.memory_blocked || !self.other_blocking_tasks.is_empty()
+    }
     /// Only the typed upgrade advice is safe to append to a short refusal.
     #[must_use]
     pub fn git_upgrade_hint(error: &anyhow::Error) -> Option<String> {
@@ -5916,36 +6106,154 @@ impl CompletionImportRefusal {
             .downcast_ref::<ChoiceGitVersion>()
             .map(ToString::to_string)
     }
+
+    #[must_use]
+    pub(super) fn all_task_ids(&self) -> BTreeSet<WorkId> {
+        let mut ids = BTreeSet::from([self.task]);
+        ids.extend(self.additional_tasks.iter().map(|&(id, _)| id));
+        ids
+    }
+
+    #[must_use]
+    pub(super) fn has_completed_acceptance(&self) -> bool {
+        self.kind.is_acceptance()
+            || self
+                .additional_tasks
+                .iter()
+                .any(|&(_, kind)| kind.is_acceptance())
+    }
+
+    #[must_use]
+    pub(super) fn kind_map(&self) -> BTreeMap<WorkId, CompletedTaskConflictKind> {
+        let mut map = BTreeMap::from([(self.task, self.kind)]);
+        for &(id, kind) in &self.additional_tasks {
+            map.insert(id, kind);
+        }
+        map
+    }
+
+    #[must_use]
+    pub(super) fn additional_completion_tasks(&self) -> BTreeSet<WorkId> {
+        self.additional_tasks
+            .iter()
+            .filter_map(|&(id, kind)| kind.is_completion().then_some(id))
+            .collect()
+    }
+
+    #[must_use]
+    pub(super) fn acceptance_map(&self) -> BTreeMap<WorkId, CompletedTaskConflictKind> {
+        let mut map = BTreeMap::new();
+        if let Some(acc) = self.kind.acceptance_only() {
+            map.insert(self.task, acc);
+        }
+        for &(id, kind) in &self.additional_tasks {
+            if let Some(acc) = kind.acceptance_only() {
+                map.insert(id, acc);
+            }
+        }
+        map
+    }
+}
+
+/// Extract a metadata-only `(reason, field)` pair for any non-typed admission
+/// blocker on `task` (never retaining free-form user text). Prefers the
+/// producing arm's structured `other_blockers` entries so multi-blocker tasks
+/// preserve every reason/field and non-relation arms are never mislabeled.
+fn static_blocker_classification(
+    task: &TaskSyncTaskResult,
+) -> Option<crate::storage::TaskSyncBlockerDetail> {
+    if !task.other_blockers.is_empty() {
+        let mut reasons: Vec<&str> = Vec::new();
+        let mut fields: Vec<&str> = Vec::new();
+        for detail in &task.other_blockers {
+            if !reasons.contains(&detail.reason.as_str()) {
+                reasons.push(detail.reason.as_str());
+            }
+            if let Some(field) = &detail.field {
+                for part in field.split(',').filter(|s| !s.is_empty()) {
+                    if !fields.contains(&part) {
+                        fields.push(part);
+                    }
+                }
+            }
+        }
+        return (!reasons.is_empty()).then(|| crate::storage::TaskSyncBlockerDetail {
+            reason: reasons.join(","),
+            field: (!fields.is_empty()).then(|| fields.join(",")),
+        });
+    }
+    let reason = task.reason.as_deref()?;
+    if reason == "completed_acceptance_conflict"
+        || (reason == "unsupported_fields" && task.completed_conflict.is_some())
+    {
+        return None;
+    }
+    Some(crate::storage::TaskSyncBlockerDetail {
+        reason: reason.to_owned(),
+        field: None,
+    })
 }
 
 fn completion_admission_error(
     stage: CompletionImportStage,
     rejected: &[&TaskSyncTaskResult],
     tasks: &[TaskSyncTaskResult],
+    memory_blocked: bool,
     message: String,
 ) -> anyhow::Error {
     // The general failure can lead with a memory or an unrelated task.
-    // Select the UUID and completion code together from a blocking row.
-    let refused = rejected.iter().find(|task| {
-        task.status == TaskSyncTaskStatus::Refused
-            && task.reason.as_deref() == Some("unsupported_fields")
-            && task.detail.as_deref().is_some_and(|fields| {
-                fields
-                    .split(',')
-                    .any(|field| field.trim() == TaskField::Completion.as_str())
-            })
-    });
-    let Some(refused) = refused else {
+    // Classify directly from the typed storage conflict kind, preserving the
+    // full completion and completed-acceptance classification for every
+    // affected task (including multiple tasks with both completion and
+    // acceptance changes).
+    let mut completed_refused: Vec<(WorkId, CompletedTaskConflictKind)> = rejected
+        .iter()
+        .filter_map(|task| Some((task.task, task.completed_conflict_kind()?)))
+        .collect();
+    if completed_refused.is_empty() {
         return anyhow::Error::msg(message);
-    };
+    }
+    let primary_idx = completed_refused
+        .iter()
+        .position(|&(_, kind)| kind.is_completion())
+        .unwrap_or(0);
+    let (task, kind) = completed_refused.remove(primary_idx);
+    // Preserve the single-completion-selection invariant for pure
+    // completion-only refusals, while keeping every refused task that carries a
+    // completed-task acceptance / bindings conflict (including dual
+    // completion+acceptance tasks so both facets resolve in one editor).
+    let additional_tasks: Vec<(WorkId, CompletedTaskConflictKind)> = completed_refused
+        .into_iter()
+        .filter(|&(_, kind)| kind.is_acceptance())
+        .collect();
+    let mut refused_ids = BTreeSet::from([task]);
+    refused_ids.extend(additional_tasks.iter().map(|&(id, _)| id));
+    let mut other_blocking_tasks = BTreeSet::new();
+    let mut other_blocker_details = BTreeMap::new();
+    for t in rejected {
+        let non_typed = static_blocker_classification(t);
+        if (!refused_ids.contains(&t.task) && t.completed_conflict_kind().is_none())
+            || non_typed.is_some()
+        {
+            other_blocking_tasks.insert(t.task);
+            if let Some(detail) = non_typed {
+                other_blocker_details.insert(t.task, detail);
+            }
+        }
+    }
     let other_unapplied_tasks = tasks
         .iter()
-        .filter(|task| task.task != refused.task && task.status != TaskSyncTaskStatus::Applied)
+        .filter(|t| !refused_ids.contains(&t.task) && t.status != TaskSyncTaskStatus::Applied)
         .count();
     anyhow::Error::new(CompletionImportRefusal {
-        task: refused.task,
+        task,
+        kind,
+        additional_tasks,
         stage,
         other_unapplied_tasks,
+        other_blocking_tasks,
+        other_blocker_details,
+        memory_blocked,
     })
     .context(message)
 }
@@ -5974,9 +6282,12 @@ fn first_outcome_unapplied_reason<'a>(
 
 impl SyncConflictState {
     // A fast-forward is the only real-parent comparison whose recorded
-    // validation base is the local parent itself. Exclude scratch operands.
+    // validation base is the local parent itself. Exclude scratch operands
+    // and held conflicts.
     pub(super) fn fast_forward_refusal(&self) -> bool {
-        self.refused_completion().is_some()
+        self.opening.held.is_none()
+            && (!self.refused_completions().is_empty()
+                || self.refused_completed_acceptance().is_some())
             && self.comparison.as_ref().is_some_and(|c| {
                 c.omitted.is_empty() && c.validation_base.as_ref() == Some(&self.local_parent)
             })
@@ -5995,6 +6306,82 @@ impl SyncConflictState {
             && !comparison.omitted.contains(&id))
         .then_some(id)
     }
+
+    pub(super) fn refused_completions(&self) -> BTreeSet<WorkId> {
+        let mut ids = BTreeSet::new();
+        if let Some(id) = self.refused_completion() {
+            ids.insert(id);
+        }
+        if let Some(comparison) = self.comparison.as_ref()
+            && self.initial_task_changes.is_some()
+            && self.local_parent != self.incoming_parent
+        {
+            let held_tasks = self
+                .opening
+                .held
+                .as_ref()
+                .and_then(|held| held.private.as_ref())
+                .map(|private| &private.held_tasks);
+            if comparison.validation_base.is_some() && self.opening.held.is_none() {
+                for &id in &comparison.additional_completion_tasks {
+                    if !comparison.omitted.contains(&id) {
+                        ids.insert(id);
+                    }
+                }
+            }
+            for (&id, &kind) in &comparison.completed_acceptance_tasks {
+                if kind.is_completion()
+                    && !comparison.omitted.contains(&id)
+                    && held_tasks.is_none_or(|held| !held.contains(&id))
+                {
+                    ids.insert(id);
+                }
+            }
+        }
+        ids
+    }
+
+    pub(super) fn refused_completed_acceptance(
+        &self,
+    ) -> Option<BTreeMap<WorkId, CompletedTaskConflictKind>> {
+        let comparison = self.comparison.as_ref()?;
+        if comparison.completed_acceptance_tasks.is_empty()
+            || self.initial_task_changes.is_none()
+            || self.local_parent == self.incoming_parent
+        {
+            return None;
+        }
+        let held_tasks = self
+            .opening
+            .held
+            .as_ref()
+            .and_then(|held| held.private.as_ref())
+            .map(|private| &private.held_tasks);
+        let filtered: BTreeMap<_, _> = comparison
+            .completed_acceptance_tasks
+            .iter()
+            .filter(|&(&id, _)| {
+                !comparison.omitted.contains(&id)
+                    && held_tasks.is_none_or(|held| !held.contains(&id))
+            })
+            .map(|(&id, &kind)| (id, kind))
+            .collect();
+        (!filtered.is_empty()).then_some(filtered)
+    }
+}
+
+fn held_task_ids(state: &SyncConflictState, decisions: &BTreeSet<WorkId>) -> BTreeSet<WorkId> {
+    if let Some(held) = &state.opening.held
+        && let Some(private) = &held.private
+    {
+        return private.held_tasks.clone();
+    }
+    let acceptance = state.refused_completed_acceptance();
+    decisions
+        .iter()
+        .copied()
+        .filter(|id| acceptance.as_ref().is_none_or(|map| !map.contains_key(id)))
+        .collect()
 }
 
 // Only an unmerged path in the original Git comparison represents two
@@ -6025,7 +6412,10 @@ pub(super) fn conflict_task_ids(
     let mut ids = state.additional_task_conflicts.clone().unwrap_or_default();
     // Earlier validation comparisons persisted the exact refusal but
     // omitted one-sided edits from the sampled and overflow paths.
-    ids.extend(state.refused_completion());
+    ids.extend(state.refused_completions());
+    if let Some(acceptance) = state.refused_completed_acceptance() {
+        ids.extend(acceptance.keys().copied());
+    }
     if state.initial_task_changes.is_none() {
         // Older records cannot distinguish an automatic merge from a choice
         // matching a parent. Recheck all differing tasks conservatively.
@@ -6083,12 +6473,9 @@ pub(super) async fn resolution_title_exclusions(
         return Ok(excluded);
     }
 
-    if let Some(held) = &state.opening.held {
+    if state.opening.held.is_some() {
         // The writer has a separate proof for these pending operands.
-        let held_tasks = held
-            .private
-            .as_ref()
-            .map_or(&decisions, |private| &private.held_tasks);
+        let held_tasks = held_task_ids(state, &decisions);
         excluded.retain(|id| !held_tasks.contains(id));
     }
     if excluded.is_empty() {
@@ -6401,20 +6788,46 @@ impl CheckoutPreview<'_> {
                 .memory_capable;
         let memories = local.memory_capable || peer_memories || basis.memory_capable;
         admit_tree_structure_and_bounds_in(repo, tree, true)?;
-        let (paths, tasks) = if validation.is_some() {
-            let paths = changed_task_paths(repo, checkout, incoming)?;
-            let tasks = git::GitTaskConflict::validation_inputs(
+        let (paths, mut tasks) = if let Some(error) = validation.as_ref() {
+            let (paths, required) = match error.downcast_ref::<CompletionImportRefusal>() {
+                Some(refusal)
+                    if refusal.kind.is_acceptance_only() && !refusal.has_other_blockers() =>
+                {
+                    let ids = refusal.all_task_ids();
+                    let paths = ids
+                        .iter()
+                        .map(|id| format!(".engram/tasks/{}.json", id.0))
+                        .collect();
+                    (paths, ids)
+                }
+                Some(refusal) => {
+                    let mut ids = refusal.all_task_ids();
+                    ids.extend(refusal.other_blocking_tasks.iter().copied());
+                    let mut paths = changed_task_paths(repo, checkout, incoming)?;
+                    paths.extend(ids.iter().map(|id| format!(".engram/tasks/{}.json", id.0)));
+                    (paths, ids)
+                }
+                None => (
+                    changed_task_paths(repo, checkout, incoming)?,
+                    BTreeSet::new(),
+                ),
+            };
+            let mut tasks = git::GitTaskConflict::validation_inputs(
                 repo,
                 &service.project_id,
                 &merge.bases[0],
                 checkout,
                 incoming,
                 &paths,
-                validation
-                    .as_ref()
-                    .and_then(|error| error.downcast_ref::<CompletionImportRefusal>())
-                    .map(|r| r.task),
+                &required,
             )?;
+            if let Some(refusal) = error.downcast_ref::<CompletionImportRefusal>() {
+                git::GitTaskConflict::annotate_completed_and_other_refusals(
+                    &mut tasks,
+                    &refusal.kind_map(),
+                    &refusal.other_blocker_details,
+                );
+            }
             (
                 tasks.iter().map(git::GitTaskConflict::path).collect(),
                 tasks,
@@ -6479,14 +6892,16 @@ impl CheckoutPreview<'_> {
             merge.shallow_bytes.as_deref(),
         )
         .await?;
+        let final_tasks = if validation.is_some() {
+            merge_opened_acceptance_rows(&mut tasks, opened.tasks, &opened.state);
+            tasks
+        } else {
+            opened.tasks
+        };
         Ok(FolderGitConflict {
             state: opened.state,
             prior_imports: CommittedSyncImports::default(),
-            tasks: if validation.is_some() {
-                tasks
-            } else {
-                opened.tasks
-            },
+            tasks: final_tasks,
             validation_detail: validation.map(|err| format!("{err:#}")),
         })
     }
@@ -7038,7 +7453,9 @@ pub(super) async fn completion_bases(
     // parents bypassing it. Deepening cannot hide such a path behind
     // that base when its own parents are cut off.
     let legacy = state
-        .refused_completion()
+        .refused_completions()
+        .into_iter()
+        .next()
         .filter(|_| recorded.is_none())
         .zip(
             state
@@ -7074,7 +7491,7 @@ pub(super) async fn completion_bases(
         let bases = result.with_context(gap)?;
         ensure!(bases.as_slice() == [base], gap());
         bases
-    } else if let Some(id) = state.refused_completion() {
+    } else if let Some(id) = state.refused_completions().into_iter().next() {
         let gap = || {
             super::task_sync_completion::InvalidChoice::history(
                 state,
@@ -7128,18 +7545,11 @@ pub(super) async fn replay_completion_merge(
     let conflicts = match merge.tree_result.status.code() {
         Some(0) => Vec::new(),
         Some(1) if kind == ChoiceKind::FastForward => return Ok(None),
-        Some(1) if refused => {
-            let mut parts = merge.tree_result.stdout.split(|byte| *byte == 0).skip(1);
-            let paths = parts
-                .by_ref()
-                .take_while(|p| !p.is_empty())
-                .collect::<Vec<_>>();
-            if !only_envelope_content_conflict(&paths, &mut parts) {
-                return Ok(None);
-            }
-            Vec::new()
+        Some(1) => {
+            let mut paths = parse_merge_tree_conflicted_paths(&merge.tree_result.stdout);
+            paths.sort();
+            paths
         }
-        Some(1) => parse_merge_tree_conflicted_paths(&merge.tree_result.stdout),
         _ => bail!("Git could not verify completion conflict paths"),
     };
     if kind == ChoiceKind::FastForward && (left == right || merge.bases.as_slice() != [left]) {
@@ -7302,8 +7712,8 @@ async fn compute_data_merge(
         "compute the exact divergent data merge tree",
     )
     .await?;
-    drop(merge_env);
     if tree_result.status.code() == Some(129) {
+        drop(merge_env);
         if verifying {
             bail!(
                 "Git could not run merge-tree to verify a completion choice. Check Git support and retry sync"
@@ -7313,6 +7723,7 @@ async fn compute_data_merge(
             "divergent task-sync merge requires Git 2.43 or newer (`git merge-tree --write-tree` and `GIT_ATTR_SOURCE`); upgrade Git or merge the data branch manually and rerun sync"
         );
     }
+    drop(merge_env);
     Ok(DataMerge {
         tree_result,
         shallow_bytes,
@@ -7353,7 +7764,7 @@ async fn verify_task_merge_bounds(
     .await
 }
 
-async fn pending_operand(
+pub(super) async fn pending_operand(
     repo: &Path,
     common: &Path,
     local: &str,
@@ -7816,6 +8227,7 @@ async fn reconcile_released_planning(
         read_repo_shallow_bytes(common)?.as_deref(),
     )
     .await?;
+    merge_opened_acceptance_rows(&mut tasks, opened.tasks, &opened.state);
     Err(FolderGitConflict {
         state: opened.state,
         tasks,
@@ -7825,22 +8237,119 @@ async fn reconcile_released_planning(
     .into())
 }
 
+fn build_completed_kind_map(
+    state: &SyncConflictState,
+) -> BTreeMap<WorkId, CompletedTaskConflictKind> {
+    let mut kind_map = BTreeMap::new();
+    for id in state.refused_completions() {
+        kind_map.insert(id, CompletedTaskConflictKind::Completion);
+    }
+    if let Some(acceptance) = state.refused_completed_acceptance() {
+        for (id, kind) in acceptance {
+            kind_map
+                .entry(id)
+                .and_modify(|existing| *existing = kind.with_completion())
+                .or_insert(kind);
+        }
+    }
+    kind_map
+}
+
+fn merge_opened_acceptance_rows(
+    tasks: &mut Vec<git::GitTaskConflict>,
+    opened_tasks: Vec<git::GitTaskConflict>,
+    state: &SyncConflictState,
+) {
+    let mut existing: BTreeSet<WorkId> = tasks
+        .iter()
+        .filter_map(|row| git::task_path(&row.path()).ok())
+        .collect();
+    for row in opened_tasks {
+        if let Ok(id) = git::task_path(&row.path())
+            && existing.insert(id)
+        {
+            tasks.push(row);
+        }
+    }
+    let kind_map = build_completed_kind_map(state);
+    let other_details = state.comparison.as_ref().map(|c| &c.other_blocker_details);
+    if !kind_map.is_empty() || other_details.is_some_and(|m| !m.is_empty()) {
+        let empty = BTreeMap::new();
+        git::GitTaskConflict::annotate_completed_and_other_refusals(
+            tasks,
+            &kind_map,
+            other_details.unwrap_or(&empty),
+        );
+    }
+}
+
+pub(super) fn completed_acceptance_comparison_rows(
+    repo: &Path,
+    project: &crate::ProjectId,
+    known_base: Option<&str>,
+    local: &str,
+    incoming: &str,
+    acceptance: &BTreeMap<WorkId, CompletedTaskConflictKind>,
+    existing: &BTreeSet<WorkId>,
+) -> Result<Vec<git::GitTaskConflict>> {
+    let required: BTreeSet<WorkId> = acceptance
+        .keys()
+        .copied()
+        .filter(|id| !existing.contains(id))
+        .collect();
+    if required.is_empty() {
+        return Ok(Vec::new());
+    }
+    let resolved_base = if let Some(base) = known_base {
+        crate::task_sync::ledger::oid(base)?;
+        Some(base.to_owned())
+    } else {
+        let merge_base_raw = git::query(
+            repo,
+            &["merge-base", "--all", local, incoming],
+            true,
+            None,
+            crate::operation_time::MINIMUM,
+        )?;
+        let mut bases = Vec::new();
+        for line in std::str::from_utf8(&merge_base_raw)?.lines() {
+            let oid = line.trim();
+            if !oid.is_empty() {
+                crate::task_sync::ledger::oid(oid)?;
+                bases.push(oid.to_owned());
+            }
+        }
+        (bases.len() == 1).then(|| bases.remove(0))
+    };
+    let paths: BTreeSet<String> = required
+        .iter()
+        .map(|id| format!(".engram/tasks/{}.json", id.0))
+        .collect();
+    let mut rows = git::GitTaskConflict::validation_inputs_optional_base(
+        repo,
+        project,
+        resolved_base.as_deref(),
+        local,
+        incoming,
+        &paths,
+        &required,
+    )?;
+    git::GitTaskConflict::annotate_completed_refusals(&mut rows, acceptance);
+    Ok(rows)
+}
+
 fn fast_forward_inputs(
     repo: &Path,
     project: &crate::ProjectId,
     local: &str,
     incoming: &str,
-    id: WorkId,
+    ids: &BTreeSet<WorkId>,
 ) -> Result<Vec<git::GitTaskConflict>> {
-    git::GitTaskConflict::validation_inputs(
-        repo,
-        project,
-        local,
-        local,
-        incoming,
-        &BTreeSet::from([format!(".engram/tasks/{}.json", id.0)]),
-        Some(id),
-    )
+    let paths = ids
+        .iter()
+        .map(|id| format!(".engram/tasks/{}.json", id.0))
+        .collect();
+    git::GitTaskConflict::validation_inputs(repo, project, local, local, incoming, &paths, ids)
 }
 
 async fn retry_comparison(
@@ -7854,21 +8363,27 @@ async fn retry_comparison(
     check_commit_in(repo, local)?;
     check_commit_in(repo, incoming)?;
     let reason = comparison.constraint.map(|issue| issue.reason().to_owned());
-    if state.fast_forward_refusal()
-        && let Some(id) = state.refused_completion()
-    {
-        return Ok((
-            fast_forward_inputs(repo, &state.project_id, local, incoming, id)?,
-            reason,
-        ));
+    if state.fast_forward_refusal() {
+        let kind_map = build_completed_kind_map(state);
+        if !kind_map.is_empty() {
+            let mut ids: BTreeSet<WorkId> = kind_map.keys().copied().collect();
+            ids.extend(comparison.other_blocking_tasks.iter().copied());
+            let mut tasks = fast_forward_inputs(repo, &state.project_id, local, incoming, &ids)?;
+            git::GitTaskConflict::annotate_completed_and_other_refusals(
+                &mut tasks,
+                &kind_map,
+                &comparison.other_blocker_details,
+            );
+            return Ok((tasks, reason));
+        }
     }
-    if let Some(held) = &state.opening.held {
+    if let Some(held) = state.opening.held.clone() {
         let base = comparison
             .validation_base
             .as_deref()
             .context("missing agreed versions for held tasks")?;
         let decisions = conflict_task_ids(repo, state)?;
-        let released = held.private.as_ref().map_or(&decisions, |p| &p.held_tasks);
+        let released = held_task_ids(state, &decisions);
         let paths = released
             .iter()
             .filter(|id| {
@@ -7907,6 +8422,21 @@ async fn retry_comparison(
                 .as_ref()
                 .map(|base| format!("original comparison against {base}, edited files preserved"));
         }
+        let existing: BTreeSet<WorkId> = tasks
+            .iter()
+            .filter_map(|row| git::task_path(&row.path()).ok())
+            .collect();
+        if let Some(acceptance) = state.refused_completed_acceptance() {
+            tasks.extend(completed_acceptance_comparison_rows(
+                repo,
+                &state.project_id,
+                None,
+                local,
+                incoming,
+                &acceptance,
+                &existing,
+            )?);
+        }
         return Ok((tasks, reason.or(detail)));
     }
     let scratch;
@@ -7918,16 +8448,52 @@ async fn retry_comparison(
     };
     if let Some(base) = &comparison.validation_base {
         check_commit_in(repo, base)?;
-        let paths = changed_task_paths(repo, operand, incoming)?;
-        let tasks = git::GitTaskConflict::validation_inputs(
+        if state.refused_completions().is_empty()
+            && !comparison.other_validation_failure
+            && let Some(acceptance) = state.refused_completed_acceptance()
+        {
+            let required: BTreeSet<WorkId> = acceptance.keys().copied().collect();
+            let paths = required
+                .iter()
+                .map(|id| format!(".engram/tasks/{}.json", id.0))
+                .collect();
+            let mut tasks = git::GitTaskConflict::validation_inputs(
+                repo,
+                &state.project_id,
+                base,
+                operand,
+                incoming,
+                &paths,
+                &required,
+            )?;
+            git::GitTaskConflict::annotate_completed_refusals(&mut tasks, &acceptance);
+            return Ok((tasks, reason));
+        }
+        let mut paths = changed_task_paths(repo, operand, incoming)?;
+        let kind_map = build_completed_kind_map(state);
+        let mut required: BTreeSet<WorkId> = kind_map.keys().copied().collect();
+        required.extend(comparison.other_blocking_tasks.iter().copied());
+        paths.extend(
+            required
+                .iter()
+                .map(|id| format!(".engram/tasks/{}.json", id.0)),
+        );
+        let mut tasks = git::GitTaskConflict::validation_inputs(
             repo,
             &state.project_id,
             base,
             operand,
             incoming,
             &paths,
-            state.refused_completion(),
+            &required,
         )?;
+        if !kind_map.is_empty() || !comparison.other_blocker_details.is_empty() {
+            git::GitTaskConflict::annotate_completed_and_other_refusals(
+                &mut tasks,
+                &kind_map,
+                &comparison.other_blocker_details,
+            );
+        }
         return Ok((
             tasks,
             reason.or_else(|| {
@@ -7937,7 +8503,7 @@ async fn retry_comparison(
             }),
         ));
     }
-    let tasks = replay_private_stages(
+    let mut tasks = replay_private_stages(
         repo,
         common,
         &state.project_id,
@@ -7947,6 +8513,21 @@ async fn retry_comparison(
         comparison.shallow.as_deref(),
     )
     .await?;
+    let existing: BTreeSet<WorkId> = tasks
+        .iter()
+        .filter_map(|row| git::task_path(&row.path()).ok())
+        .collect();
+    if let Some(acceptance) = state.refused_completed_acceptance() {
+        tasks.extend(completed_acceptance_comparison_rows(
+            repo,
+            &state.project_id,
+            None,
+            operand,
+            incoming,
+            &acceptance,
+            &existing,
+        )?);
+    }
     Ok((tasks, None))
 }
 
@@ -8024,7 +8605,13 @@ impl PrivateComparison {
         let mut tasks = if let Some(base) = &self.validation_base {
             let paths = changed_task_paths(repo, local, incoming)?;
             git::GitTaskConflict::validation_inputs(
-                repo, project, base, local, incoming, &paths, None,
+                repo,
+                project,
+                base,
+                local,
+                incoming,
+                &paths,
+                &BTreeSet::new(),
             )?
         } else if let Some(preview) = preview {
             private_stages(
@@ -8148,18 +8735,45 @@ async fn merge_divergent_ref(
             }
             // Compare the same inputs as the isolated merge. The private
             // parent can carry temporary copies of pending restorations.
-            let paths = changed_task_paths(code_checkout, operand, incoming)?;
-            let tasks = git::GitTaskConflict::validation_inputs(
+            let (paths, required) = match error.downcast_ref::<CompletionImportRefusal>() {
+                Some(refusal)
+                    if refusal.kind.is_acceptance_only() && !refusal.has_other_blockers() =>
+                {
+                    let ids = refusal.all_task_ids();
+                    let paths = ids
+                        .iter()
+                        .map(|id| format!(".engram/tasks/{}.json", id.0))
+                        .collect();
+                    (paths, ids)
+                }
+                Some(refusal) => {
+                    let mut ids = refusal.all_task_ids();
+                    ids.extend(refusal.other_blocking_tasks.iter().copied());
+                    let mut paths = changed_task_paths(code_checkout, operand, incoming)?;
+                    paths.extend(ids.iter().map(|id| format!(".engram/tasks/{}.json", id.0)));
+                    (paths, ids)
+                }
+                None => (
+                    changed_task_paths(code_checkout, operand, incoming)?,
+                    BTreeSet::new(),
+                ),
+            };
+            let mut tasks = git::GitTaskConflict::validation_inputs(
                 code_checkout,
                 &local_basis.project_id,
                 comparison_base,
                 operand,
                 incoming,
                 &paths,
-                error
-                    .downcast_ref::<CompletionImportRefusal>()
-                    .map(|r| r.task),
+                &required,
             )?;
+            if let Some(refusal) = error.downcast_ref::<CompletionImportRefusal>() {
+                git::GitTaskConflict::annotate_completed_and_other_refusals(
+                    &mut tasks,
+                    &refusal.kind_map(),
+                    &refusal.other_blocker_details,
+                );
+            }
             let mut conflicted_paths = tasks
                 .iter()
                 .map(git::GitTaskConflict::path)
@@ -8197,6 +8811,7 @@ async fn merge_divergent_ref(
                 shallow_bytes,
             )
             .await?;
+            merge_opened_acceptance_rows(&mut tasks, opened.tasks, &opened.state);
             Err(FolderGitConflict {
                 state: opened.state,
                 prior_imports: CommittedSyncImports::default(),
@@ -8468,41 +9083,244 @@ mod tests {
 
     #[test]
     fn completion_refusal_selects_the_blocking_field_and_counts_other_unapplied_tasks() {
-        let row = |status, reason: &str, detail: &str| TaskSyncTaskResult {
+        let row = |status, reason: &str, detail: &str, completed_conflict| TaskSyncTaskResult {
             task: WorkId(uuid::Uuid::now_v7()),
             status,
             reason: Some(reason.into()),
             detail: Some(detail.into()),
+            completed_conflict,
+            other_blockers: Vec::new(),
         };
-        let unrelated = row(TaskSyncTaskStatus::Refused, "unsupported_fields", "kind");
-        let completion = row(
+        let unrelated = row(
+            TaskSyncTaskStatus::Refused,
+            "unsupported_fields",
+            "kind",
+            None,
+        );
+        let mut completion = row(
             TaskSyncTaskStatus::Refused,
             "unsupported_fields",
             "kind, completion",
+            Some(CompletedTaskConflictKind::Completion),
         );
-        let held = row(TaskSyncTaskStatus::Held, "active_run", "");
-        let applied = row(TaskSyncTaskStatus::Applied, "", "");
+        completion
+            .other_blockers
+            .push(crate::storage::TaskSyncBlockerDetail {
+                reason: "unsupported_fields".into(),
+                field: Some("kind".into()),
+            });
+        let held = row(TaskSyncTaskStatus::Held, "active_run", "", None);
+        let applied = row(TaskSyncTaskStatus::Applied, "", "", None);
         let tasks = [unrelated, completion, held, applied];
         let generic_reason = "the first admission error concerned a memory".to_owned();
         let error = completion_admission_error(
             CompletionImportStage::FastForward,
             &[&tasks[0], &tasks[1]],
             &tasks,
+            false,
             generic_reason.clone(),
         );
         let refusal = error.downcast_ref::<CompletionImportRefusal>().unwrap();
         assert_eq!(refusal.task, tasks[1].task);
         assert_eq!(refusal.other_unapplied_tasks, 2);
+        assert!(refusal.has_other_blockers());
+        assert_eq!(
+            refusal.other_blocking_tasks,
+            BTreeSet::from([tasks[0].task, tasks[1].task])
+        );
         assert_eq!(error.to_string(), generic_reason);
 
         let error = completion_admission_error(
             CompletionImportStage::FastForward,
             &[&tasks[0]],
             &tasks,
+            false,
             generic_reason.clone(),
         );
         assert!(error.downcast_ref::<CompletionImportRefusal>().is_none());
         assert_eq!(error.to_string(), generic_reason);
+
+        let acceptance = row(
+            TaskSyncTaskStatus::Refused,
+            CompletedTaskConflictKind::Acceptance.code(),
+            CompletedTaskConflictKind::Acceptance.field_label(),
+            Some(CompletedTaskConflictKind::Acceptance),
+        );
+        let bindings = row(
+            TaskSyncTaskStatus::Refused,
+            CompletedTaskConflictKind::AcceptanceBindings.code(),
+            CompletedTaskConflictKind::AcceptanceBindings.field_label(),
+            Some(CompletedTaskConflictKind::AcceptanceBindings),
+        );
+        let generic_display = UnappliedOutcomeReason::Task(&acceptance).to_string();
+        assert!(
+            generic_display.contains(&acceptance.task.0.to_string()),
+            "UnappliedOutcomeReason::Task must preserve task UUID: {generic_display}"
+        );
+        let acc_tasks = [acceptance, bindings, tasks[2].clone(), tasks[3].clone()];
+        let acc_error = completion_admission_error(
+            CompletionImportStage::Merge,
+            &[&acc_tasks[0], &acc_tasks[1]],
+            &acc_tasks,
+            false,
+            generic_reason,
+        );
+        let acc_refusal = acc_error.downcast_ref::<CompletionImportRefusal>().unwrap();
+        assert_eq!(acc_refusal.task, acc_tasks[0].task);
+        assert_eq!(acc_refusal.kind, CompletedTaskConflictKind::Acceptance);
+        assert!(!acc_refusal.has_other_blockers());
+        assert_eq!(
+            acc_refusal.additional_tasks,
+            vec![(
+                acc_tasks[1].task,
+                CompletedTaskConflictKind::AcceptanceBindings
+            )]
+        );
+        assert_eq!(acc_refusal.other_unapplied_tasks, 1);
+
+        // Mixed candidate refusing one task for completion and two other
+        // completed tasks for acceptance / bindings preserves all three.
+        let mixed_tasks = [
+            tasks[1].clone(),
+            acc_tasks[0].clone(),
+            acc_tasks[1].clone(),
+            tasks[2].clone(),
+            tasks[3].clone(),
+        ];
+        let mixed_error = completion_admission_error(
+            CompletionImportStage::Merge,
+            &[&mixed_tasks[0], &mixed_tasks[1], &mixed_tasks[2]],
+            &mixed_tasks,
+            false,
+            "mixed refusal".into(),
+        );
+        let mixed_refusal = mixed_error
+            .downcast_ref::<CompletionImportRefusal>()
+            .unwrap();
+        assert_eq!(mixed_refusal.task, mixed_tasks[0].task);
+        assert_eq!(mixed_refusal.kind, CompletedTaskConflictKind::Completion);
+        assert!(mixed_refusal.has_completed_acceptance());
+        assert_eq!(
+            mixed_refusal.additional_tasks,
+            vec![
+                (mixed_tasks[1].task, CompletedTaskConflictKind::Acceptance),
+                (
+                    mixed_tasks[2].task,
+                    CompletedTaskConflictKind::AcceptanceBindings
+                ),
+            ]
+        );
+        assert_eq!(mixed_refusal.acceptance_map().len(), 2);
+        assert_eq!(mixed_refusal.other_unapplied_tasks, 1);
+
+        // Same-task combined Completion + Acceptance refusal preserves both
+        // field classifications on the single UUID.
+        let same_task = row(
+            TaskSyncTaskStatus::Refused,
+            "unsupported_fields",
+            "completion",
+            Some(CompletedTaskConflictKind::CompletionAndAcceptance),
+        );
+        let same_tasks = [same_task.clone(), tasks[3].clone()];
+        let same_error = completion_admission_error(
+            CompletionImportStage::FastForward,
+            &[&same_tasks[0]],
+            &same_tasks,
+            false,
+            "same-task mixed refusal".into(),
+        );
+        let same_refusal = same_error
+            .downcast_ref::<CompletionImportRefusal>()
+            .unwrap();
+        assert_eq!(same_refusal.task, same_task.task);
+        assert_eq!(
+            same_refusal.kind,
+            CompletedTaskConflictKind::CompletionAndAcceptance
+        );
+        assert!(same_refusal.kind.is_completion());
+        assert!(same_refusal.has_completed_acceptance());
+        assert_eq!(same_refusal.additional_tasks, Vec::new());
+        assert_eq!(
+            same_refusal.acceptance_map().get(&same_task.task),
+            Some(&CompletedTaskConflictKind::Acceptance)
+        );
+        assert_eq!(same_refusal.other_unapplied_tasks, 0);
+
+        // Two completion-only refused tasks preserve the single-completion
+        // selection invariant: only the first is selected, and the unselected
+        // second completion task stays out of additional_tasks and
+        // other_blocking_tasks while still counted in other_unapplied_tasks.
+        let comp_a = row(
+            TaskSyncTaskStatus::Refused,
+            "unsupported_fields",
+            "completion",
+            Some(CompletedTaskConflictKind::Completion),
+        );
+        let comp_b = row(
+            TaskSyncTaskStatus::Refused,
+            "unsupported_fields",
+            "completion",
+            Some(CompletedTaskConflictKind::Completion),
+        );
+        let two_comp_tasks = [comp_a.clone(), comp_b.clone(), tasks[3].clone()];
+        let two_comp_error = completion_admission_error(
+            CompletionImportStage::Merge,
+            &[&two_comp_tasks[0], &two_comp_tasks[1]],
+            &two_comp_tasks,
+            false,
+            "two completion refusals".into(),
+        );
+        let two_comp_refusal = two_comp_error
+            .downcast_ref::<CompletionImportRefusal>()
+            .unwrap();
+        assert_eq!(two_comp_refusal.task, comp_a.task);
+        assert_eq!(two_comp_refusal.kind, CompletedTaskConflictKind::Completion);
+        assert!(two_comp_refusal.additional_tasks.is_empty());
+        assert!(two_comp_refusal.other_blocking_tasks.is_empty());
+        assert!(two_comp_refusal.other_blocker_details.is_empty());
+        assert!(!two_comp_refusal.has_other_blockers());
+        assert_eq!(two_comp_refusal.other_unapplied_tasks, 1);
+
+        // Two dual Completion+Acceptance refused tasks preserve both tasks with
+        // their full dual classification so both completion and acceptance
+        // resolve together.
+        let dual_a = row(
+            TaskSyncTaskStatus::Refused,
+            "unsupported_fields",
+            "completion",
+            Some(CompletedTaskConflictKind::CompletionAndAcceptance),
+        );
+        let dual_b = row(
+            TaskSyncTaskStatus::Refused,
+            "unsupported_fields",
+            "completion",
+            Some(CompletedTaskConflictKind::CompletionAndAcceptance),
+        );
+        let dual_tasks = [dual_a.clone(), dual_b.clone(), tasks[3].clone()];
+        let dual_error = completion_admission_error(
+            CompletionImportStage::FastForward,
+            &[&dual_tasks[0], &dual_tasks[1]],
+            &dual_tasks,
+            false,
+            "two dual completion+acceptance refusals".into(),
+        );
+        let dual_refusal = dual_error
+            .downcast_ref::<CompletionImportRefusal>()
+            .unwrap();
+        assert_eq!(dual_refusal.task, dual_a.task);
+        assert_eq!(
+            dual_refusal.additional_tasks,
+            vec![(
+                dual_b.task,
+                CompletedTaskConflictKind::CompletionAndAcceptance
+            )]
+        );
+        assert_eq!(
+            dual_refusal.additional_completion_tasks(),
+            BTreeSet::from([dual_b.task])
+        );
+        assert_eq!(dual_refusal.acceptance_map().len(), 2);
+        assert_eq!(dual_refusal.other_unapplied_tasks, 0);
     }
 
     #[test]
@@ -16919,6 +17737,8 @@ mod tests {
                 status: TaskSyncTaskStatus::Held,
                 reason: None,
                 detail: None,
+                completed_conflict: None,
+                other_blockers: Vec::new(),
             }],
             &[],
             &[]

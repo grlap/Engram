@@ -45,7 +45,9 @@ pub(crate) use work::task_sync::shared::{
     restored_event_lifecycle_segments,
 };
 pub(crate) use work::task_sync::shared_disposal::shared_disposal_projection;
-pub use work::task_sync::{TaskSyncTaskResult, TaskSyncTaskStatus};
+pub use work::task_sync::{
+    CompletedTaskConflictKind, TaskSyncBlockerDetail, TaskSyncTaskResult, TaskSyncTaskStatus,
+};
 pub mod migration;
 mod named_root_read;
 pub use named_root_read::NamedRootReadRefusal;

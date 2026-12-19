@@ -201,6 +201,7 @@ pub(crate) enum FolderDeltaBasis<'a> {
         prior_members: &'a BTreeMap<WorkId, [u8; 32]>,
         decisions: Option<&'a BTreeSet<WorkId>>,
         completion_choices: &'a BTreeMap<WorkId, crate::task_sync::SharedCompletion>,
+        acceptance_choices: &'a BTreeSet<WorkId>,
         // Unmerged pending tasks require a pinned peer proof. A present
         // entry with no usable document cannot preserve the claim.
         resolution_peer: &'a BTreeMap<WorkId, Option<TaskDocument>>,
@@ -1385,6 +1386,8 @@ fn apply_on(
             status: TaskSyncTaskStatus::Held,
             reason: Some("selected_planning_pending".into()),
             detail: Some(detail),
+            completed_conflict: None,
+            other_blockers: Vec::new(),
         });
     }
     if let FolderDeltaBasis::Sync {
@@ -1413,6 +1416,8 @@ fn apply_on(
                         task,
                         &format!("run {}", run.0),
                     )),
+                    completed_conflict: None,
+                    other_blockers: Vec::new(),
                 });
             }
         }
@@ -1465,6 +1470,8 @@ fn apply_on(
                     task,
                     &format!("run {}", run.0),
                 )),
+                completed_conflict: None,
+                other_blockers: Vec::new(),
             });
             continue;
         }
@@ -1699,6 +1706,8 @@ fn apply_on(
                 .into(),
             ),
             detail: Some(detail),
+            completed_conflict: None,
+            other_blockers: Vec::new(),
         });
     }
     let mut unpublished = Vec::new();
@@ -1943,6 +1952,12 @@ fn apply_on(
             FolderDeltaBasis::Sync {
                 completion_choices, ..
             } => Some(completion_choices),
+            _ => None,
+        },
+        match basis {
+            FolderDeltaBasis::Sync {
+                acceptance_choices, ..
+            } => Some(acceptance_choices),
             _ => None,
         },
         |mut read| {
@@ -2805,6 +2820,8 @@ fn hold_back_beside_unpublished(
             detail: Some(format!(
                 "this task depends on unpublished local planning along {path}. Export and commit that planning, then import again to retry this held task"
             )),
+            completed_conflict: None,
+            other_blockers: Vec::new(),
         });
         paths.insert(task, path);
     }

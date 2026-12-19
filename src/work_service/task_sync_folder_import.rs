@@ -158,6 +158,7 @@ struct SelectedImport {
     prior_members: BTreeMap<WorkId, [u8; 32]>,
     changes: TaskChanges,
     completion_choices: BTreeMap<WorkId, crate::task_sync::SharedCompletion>,
+    acceptance_choices: BTreeSet<WorkId>,
     selections: PendingSelections,
     legacy: Option<LegacyFolderWrites>,
     memories: BTreeMap<String, KeyHistory>,
@@ -889,6 +890,7 @@ impl LocalWorkService {
             FolderDeltaBasis::Sync {
                 prior_members: &selection.prior_members,
                 completion_choices: &selection.completion_choices,
+                acceptance_choices: &selection.acceptance_choices,
                 decisions,
                 resolution_peer: &resolution_peer,
                 title_exclusions,
@@ -1970,11 +1972,58 @@ impl LocalWorkService {
                     _ => true,
                 });
         let selections = self.selection_holds(repo, head, &delta, &read.held, now)?;
-        let completion_choices = match route {
+        let (completion_choices, acceptance_choices) = match route {
             ImportRoute::Sync(sync_ref) => {
-                super::task_sync_completion::verified(repo, &self.project_id, sync_ref, &delta)?
+                let completion_choices = super::task_sync_completion::verified(
+                    repo,
+                    &self.project_id,
+                    sync_ref,
+                    &delta,
+                )?;
+                let mut acceptance_choices = super::task_sync_completion::verified_acceptance(
+                    repo,
+                    &self.project_id,
+                    &delta,
+                )?;
+                let held_completed: BTreeMap<WorkId, &crate::task_sync::TaskDocument> = read
+                    .held
+                    .iter()
+                    .filter(|(id, _)| !acceptance_choices.contains(id))
+                    .filter_map(|(&id, doc)| {
+                        let doc = doc.as_ref()?;
+                        (doc.lifecycle == crate::WorkLifecycle::Completed).then_some((id, doc))
+                    })
+                    .collect();
+                if !held_completed.is_empty() {
+                    let store = self.read_store_at(now)?;
+                    let mut held_changed = BTreeMap::new();
+                    for (id, after) in held_completed {
+                        let current = match store.get_work_item(id) {
+                            Ok(current) => current,
+                            Err(crate::storage::StoreError::WorkNotFound(_)) => continue,
+                            Err(error) => return Err(error.into()),
+                        };
+                        if current.lifecycle == crate::WorkLifecycle::Completed
+                            && (current.acceptance != after.acceptance
+                                || current.acceptance_bindings != after.acceptance_bindings)
+                        {
+                            held_changed.insert(id, after);
+                        }
+                    }
+                    if !held_changed.is_empty() {
+                        acceptance_choices.extend(
+                            super::task_sync_completion::verified_held_acceptance(
+                                repo,
+                                &self.project_id,
+                                &delta.incoming_commit,
+                                &held_changed,
+                            )?,
+                        );
+                    }
+                }
+                (completion_choices, acceptance_choices)
             }
-            ImportRoute::Folder { .. } => BTreeMap::new(),
+            ImportRoute::Folder { .. } => (BTreeMap::new(), BTreeSet::new()),
         };
         let mut changes = delta
             .changed
@@ -1992,6 +2041,7 @@ impl LocalWorkService {
             bytes_after: delta.bytes_after,
             prior_members: read.prior_members,
             completion_choices,
+            acceptance_choices,
             changes,
             legacy: None,
             memories: read.memories,
@@ -2207,6 +2257,7 @@ impl LocalWorkService {
             bytes_after: delta.bytes_after,
             prior_members: BTreeMap::new(),
             completion_choices: BTreeMap::new(),
+            acceptance_choices: BTreeSet::new(),
             changes,
             legacy: Some(LegacyFolderWrites {
                 shared,

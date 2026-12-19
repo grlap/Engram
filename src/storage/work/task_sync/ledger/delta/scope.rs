@@ -121,6 +121,7 @@ pub(super) fn apply(
         &std::collections::BTreeSet::new(),
         std::collections::BTreeSet::new(),
         None,
+        None,
         // The strict delta checks its governing scope, not the whole read
         // set: a member changed only by shared notes or activity governs
         // nothing.

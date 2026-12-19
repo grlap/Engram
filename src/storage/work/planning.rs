@@ -1016,18 +1016,23 @@ pub(super) fn revised_event(
 /// planning revision under project authority, on the caller's transaction.
 /// Origin does not change planning authority. Open/proposed tasks delegate to
 /// `revise_work_on`; completed tasks take a narrow scalar-only branch that
-/// refuses acceptance and acceptance-binding patches.
+/// allows acceptance/binding updates only when explicitly admitted by an
+/// authorized conflict resolution without reopening or moving prior local
+/// evidence.
 pub(super) fn apply_folder_scalar_revision_on(
     transaction: &Transaction<'_>,
     work_id: WorkId,
     change: &crate::task_sync::folder_plan::ScalarChange,
+    allow_completed_acceptance: bool,
     actor: &crate::domain::ActorContext,
     at: DateTime<Utc>,
 ) -> Result<WorkItem, StoreError> {
     let mut item = load_work_item(transaction, work_id)?;
     if item.lifecycle == WorkLifecycle::Completed {
         let patch = change.patch();
-        if patch.acceptance.is_some() || patch.acceptance_bindings.is_some() {
+        if !allow_completed_acceptance
+            && (patch.acceptance.is_some() || patch.acceptance_bindings.is_some())
+        {
             return Err(StoreError::WorkNotOpen(item.work_id));
         }
         NativePlanningEvent::Ordinary.check(transaction, work_id)?;
@@ -1040,10 +1045,18 @@ pub(super) fn apply_folder_scalar_revision_on(
             actor,
             at,
         )?;
+        let previous_item = item.clone();
         apply_revision_fields_on(transaction, &mut item, &patch)?;
         item.revision += 1;
         item.updated_at = at;
         refuse_longer_text_search_cannot_read(transaction, &item)?;
+        if patch.acceptance.is_some() || patch.acceptance_bindings.is_some() {
+            super::decision::validate_decision_bearing_planning_edit_on(
+                transaction,
+                &item,
+                Some(&previous_item),
+            )?;
+        }
         persist_work_item(transaction, &item)?;
         let event = revised_event(
             &item,

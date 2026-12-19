@@ -75,6 +75,7 @@ pub(in crate::storage::work::task_sync) fn admit_on(
     published: &BTreeSet<WorkId>,
     preserve_planning: BTreeSet<WorkId>,
     completion_choices: Option<&BTreeMap<WorkId, task_sync::SharedCompletion>>,
+    acceptance_choices: Option<&BTreeSet<WorkId>>,
     unchanged: impl FnOnce(BTreeSet<WorkId>) -> Result<(), StoreError>,
     now: chrono::DateTime<chrono::Utc>,
     allow_partial: bool,
@@ -111,6 +112,7 @@ pub(in crate::storage::work::task_sync) fn admit_on(
             sync_title_exclusions,
         },
         completion_choices,
+        acceptance_choices,
         now,
         allow_partial,
     )
@@ -264,6 +266,7 @@ pub(super) fn admit_import_on(
             sync_title_exclusions: None,
         },
         None,
+        None,
         now,
         false,
     )?;
@@ -277,6 +280,8 @@ pub(super) fn admit_import_on(
                 detail: Some(
                     "the committed planning is unchanged from the ordinary baseline".into(),
                 ),
+                completed_conflict: None,
+                other_blockers: Vec::new(),
             }),
     );
     application.tasks.sort_by_key(|row| row.task);
@@ -321,6 +326,7 @@ fn admit_captured_on(
     published: &BTreeSet<WorkId>,
     component: CapturedComponent<'_>,
     completion_choices: Option<&BTreeMap<WorkId, task_sync::SharedCompletion>>,
+    acceptance_choices: Option<&BTreeSet<WorkId>>,
     now: chrono::DateTime<chrono::Utc>,
     allow_partial: bool,
 ) -> Result<(Vec<ReconciliationWorkBasis>, folder_admission::Application), StoreError> {
@@ -444,6 +450,9 @@ fn admit_captured_on(
     prospective.profile = publication_profile.clone();
     prospective.preserve_planning = preserve_planning;
     prospective.sync_title_exclusions = sync_title_exclusions;
+    if let Some(choices) = acceptance_choices {
+        prospective.acceptance_choices.clone_from(choices);
+    }
     let original = OriginGraph {
         documents: origins.documents.into_values().collect(),
         notes_included: origins.notes_included,

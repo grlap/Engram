@@ -567,6 +567,17 @@ pub(super) struct ConflictComparison {
     pub(super) constraint: Option<OpeningConstraint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) unsupported_completion_task: Option<WorkId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) additional_completion_tasks: BTreeSet<WorkId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) completed_acceptance_tasks:
+        BTreeMap<WorkId, crate::storage::CompletedTaskConflictKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) other_validation_failure: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) other_blocking_tasks: BTreeSet<WorkId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) other_blocker_details: BTreeMap<WorkId, crate::storage::TaskSyncBlockerDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) other_unapplied_tasks: Option<usize>,
     // Completion refusals store the shallow file verbatim, or an empty
@@ -2127,11 +2138,12 @@ impl ScanByteBudgets {
 }
 
 struct ScanAccumulator<'a> {
-    // Charge this one task after scanning its siblings. Its editor may
-    // contain formatting added around the completion alternatives.
-    choice_path: Option<&'a str>,
+    // Charge refused completion tasks after scanning siblings. Their editors
+    // may contain formatting added around the completion alternatives.
+    choice_paths: &'a BTreeMap<String, WorkId>,
     seen_entries: usize,
     text_total_bytes: u64,
+    choice_raw_bytes: u64,
     evidence_total_bytes: u64,
     engram_files: BTreeMap<String, Vec<u8>>,
     extras: Vec<String>,
@@ -2198,9 +2210,10 @@ fn scan_confined_worktree_rec(
                 budgets.text_total.saturating_sub(acc.text_total_bytes),
             )
         };
-        let choice = acc.choice_path == Some(inner);
+        let choice = acc.choice_paths.contains_key(inner);
+        let open_text_total = ScanByteBudgets::for_opening().text_total;
         let read_cap = if choice {
-            MAX_CONFLICT_OPEN_TEXT_BYTES
+            MAX_CONFLICT_OPEN_TEXT_BYTES.min(open_text_total.saturating_sub(acc.choice_raw_bytes))
         } else {
             file_limit.min(remaining_budget)
         };
@@ -2211,9 +2224,14 @@ fn scan_confined_worktree_rec(
         let byte_len = u64::try_from(bytes.len())?;
         if choice {
             ensure!(
-                byte_len <= read_cap,
+                byte_len <= MAX_CONFLICT_OPEN_TEXT_BYTES,
                 "completion comparison exceeds the conflict file limit"
             );
+            ensure!(
+                acc.choice_raw_bytes.saturating_add(byte_len) <= open_text_total,
+                "completion comparisons exceed the aggregate conflict size limit"
+            );
+            acc.choice_raw_bytes = acc.choice_raw_bytes.saturating_add(byte_len);
             acc.engram_files.insert(inner.to_owned(), bytes);
             continue;
         }
@@ -2238,12 +2256,13 @@ fn scan_confined_worktree_rec(
 fn scan_verified_worktree<'a>(
     root: &PrivateDirectory,
     budgets: ScanByteBudgets,
-    choice_path: Option<&'a str>,
+    choice_paths: &'a BTreeMap<String, WorkId>,
 ) -> Result<ScanAccumulator<'a>> {
     let mut acc = ScanAccumulator {
-        choice_path,
+        choice_paths,
         seen_entries: 0,
         text_total_bytes: 0,
+        choice_raw_bytes: 0,
         evidence_total_bytes: 0,
         engram_files: BTreeMap::new(),
         extras: Vec::new(),
@@ -2254,29 +2273,78 @@ fn scan_verified_worktree<'a>(
 }
 
 impl ScanAccumulator<'_> {
-    fn fit_completion_choice(&mut self) -> Result<(), &'static str> {
-        let Some(bytes) = self
-            .choice_path
-            .and_then(|path| self.engram_files.get_mut(path))
-        else {
-            return Ok(());
-        };
+    fn fit_completion_choice(&mut self) -> Result<(), (WorkId, &'static str)> {
         let limits = ScanByteBudgets::for_resolution();
-        let remaining = limits.text_total.saturating_sub(self.text_total_bytes);
-        if bytes.len() as u64 > limits.text_file.min(remaining) {
-            // Preserve exact parent bytes whenever they fit. Compact only
-            // the in-memory selection, rejecting duplicate JSON keys before
-            // serialization. The normal document and identity checks follow.
-            let value =
-                crate::graph_snapshot::json_input::parse(bytes).map_err(|_| "Invalid task JSON")?;
-            *bytes = serde_json::to_vec(&value).map_err(|_| "Cannot compact task JSON")?;
+        let mut compacted = BTreeSet::new();
+        let mut choice_total: u64 = 0;
+        // Pass 1: preserve exact parent bytes when each file fits the per-file
+        // limit, compacting individually oversized choice files first.
+        for (path, &id) in self.choice_paths {
+            let Some(bytes) = self.engram_files.get_mut(path) else {
+                continue;
+            };
             if bytes.len() as u64 > limits.text_file {
-                return Err("Resolved completion choice exceeds the per-file size limit");
+                // Preserve exact parent bytes whenever they fit. Compact only
+                // the in-memory selection, rejecting duplicate JSON keys before
+                // serialization. The normal document and identity checks follow.
+                let value = crate::graph_snapshot::json_input::parse(bytes)
+                    .map_err(|_| (id, "Invalid task JSON"))?;
+                *bytes =
+                    serde_json::to_vec(&value).map_err(|_| (id, "Cannot compact task JSON"))?;
+                if bytes.len() as u64 > limits.text_file {
+                    return Err((
+                        id,
+                        "Resolved completion choice exceeds the per-file size limit",
+                    ));
+                }
+                compacted.insert(path.as_str());
             }
-            if bytes.len() as u64 > remaining {
-                return Err("Resolved completion choice exceeds the aggregate size limit");
+            choice_total = choice_total.saturating_add(bytes.len() as u64);
+        }
+        // Pass 2: if the combined choice set exceeds the aggregate resolution
+        // budget, compact remaining pretty-printed choices across the set
+        // before rejecting so valid multi-task choices that fit compactly pass.
+        if self.text_total_bytes.saturating_add(choice_total) > limits.text_total {
+            for (path, &id) in self.choice_paths {
+                if compacted.contains(path.as_str()) {
+                    continue;
+                }
+                let Some(bytes) = self.engram_files.get_mut(path) else {
+                    continue;
+                };
+                let before = bytes.len() as u64;
+                let value = crate::graph_snapshot::json_input::parse(bytes)
+                    .map_err(|_| (id, "Invalid task JSON"))?;
+                *bytes =
+                    serde_json::to_vec(&value).map_err(|_| (id, "Cannot compact task JSON"))?;
+                let after = bytes.len() as u64;
+                if after > limits.text_file {
+                    return Err((
+                        id,
+                        "Resolved completion choice exceeds the per-file size limit",
+                    ));
+                }
+                choice_total = choice_total.saturating_sub(before).saturating_add(after);
+                if self.text_total_bytes.saturating_add(choice_total) <= limits.text_total {
+                    break;
+                }
             }
         }
+        if self.text_total_bytes.saturating_add(choice_total) > limits.text_total {
+            let Some(&id) = self
+                .choice_paths
+                .iter()
+                .max_by_key(|(path, _)| self.engram_files.get(path.as_str()).map_or(0, Vec::len))
+                .map(|(_, id)| id)
+            else {
+                return Ok(());
+            };
+            return Err((
+                id,
+                "Resolved completion choice exceeds the aggregate size limit",
+            ));
+        }
+        self.text_total_bytes = self.text_total_bytes.saturating_add(choice_total);
         Ok(())
     }
 }
@@ -2722,6 +2790,61 @@ pub(super) async fn stage_conflict(
     }
 }
 
+fn mark_refused_completion_files(
+    code_checkout: &Path,
+    refused_completions: &BTreeSet<WorkId>,
+    validation: Option<&ConflictValidation<'_>>,
+    has_completion_refusal: bool,
+    tasks: &[git::GitTaskConflict],
+    materialized_files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let limits = ScanByteBudgets::for_opening();
+    let mut parent_texts = git::GitTaskConflict::parent_text_by_task(tasks);
+    if let Some(input) = validation {
+        parent_texts.extend(git::GitTaskConflict::parent_text_by_task(input.tasks));
+    }
+    for &id in refused_completions {
+        if let Some(&parents) = parent_texts.get(&id)
+            && let Some(file) = materialized_files.get_mut(&format!("tasks/{}.json", id.0))
+        {
+            super::task_sync_completion::mark_refused_file(file, parents)?;
+            ensure!(
+                file.len() as u64 <= limits.text_file,
+                "completion comparison exceeds the conflict file limit"
+            );
+        }
+    }
+    // The envelope was settled before admission, even if a pending
+    // restoration excludes the refused task from explicit choice.
+    if let Some(input) = validation
+        && has_completion_refusal
+        && let Some(tree) = input.resolved_envelope_tree
+    {
+        let envelope = git::query(
+            code_checkout,
+            &["cat-file", "blob", &format!("{tree}:.engram/project.json")],
+            false,
+            None,
+            crate::task_sync::data_worktree::QUERY_BOUND,
+        )?;
+        ensure!(
+            envelope.len() as u64 <= limits.text_file,
+            "selected project envelope exceeds the conflict file limit"
+        );
+        materialized_files.insert("project.json".to_owned(), envelope);
+    }
+    let total: u64 = materialized_files
+        .iter()
+        .filter(|(path, _)| !path.starts_with("evidence/"))
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum();
+    ensure!(
+        total <= limits.text_total,
+        "completion comparison exceeds the conflict directory limit"
+    );
+    Ok(())
+}
+
 pub(super) struct ConflictValidation<'a> {
     pub error: &'a anyhow::Error,
     pub tasks: &'a [git::GitTaskConflict],
@@ -2813,12 +2936,13 @@ pub(super) async fn open_isolated_conflict(
         } else {
             incoming_parent
         };
-        let tasks = stage_conflict(
+        let mut tasks = stage_conflict(
             &mut merge_env, merge_operand, staged_incoming, validation_base.is_none(),
         ).await?;
         let stage_handle = merge_env.work_tree_handle()?;
+        let empty_choices = BTreeMap::new();
         let ScanAccumulator { engram_files: mut materialized_files, extras, .. } =
-            scan_verified_worktree(stage_handle, ScanByteBudgets::for_opening(), None)?;
+            scan_verified_worktree(stage_handle, ScanByteBudgets::for_opening(), &empty_choices)?;
         ensure!(
             extras.is_empty(),
             "isolated conflict merge produced unexpected paths outside .engram/: {}",
@@ -2845,6 +2969,19 @@ pub(super) async fn open_isolated_conflict(
         // pin referenced by a landed `Opening` record (if the rename itself
         // failed, the next sync's sweep removes any unreferenced pin).
         let conflicted_path_count = conflicted_paths.len();
+        let conflicted_task_ids: BTreeSet<WorkId> = conflicted_paths
+            .iter()
+            .filter(|path| path.starts_with(".engram/tasks/"))
+            .filter_map(|path| git::task_path(path).ok())
+            .collect();
+        let omitted: BTreeSet<WorkId> = if local_parent == merge_operand || opening.held.is_some() {
+            BTreeSet::new()
+        } else {
+            super::task_sync_sync::changed_task_paths(code_checkout, local_parent, merge_operand)?
+                .iter()
+                .map(|path| git::task_path(path))
+                .collect::<Result<_>>()?
+        };
         let mut paths = conflicted_paths.into_iter();
         let sampled_paths: Vec<_> = paths.by_ref().take(MAX_STORED_CONFLICT_PATH_SAMPLES).collect();
         let additional_task_conflicts = (sampled_paths.len() < conflicted_path_count)
@@ -2854,6 +2991,92 @@ pub(super) async fn open_isolated_conflict(
         let completion_refusal = validation.as_ref().and_then(|input| {
             input.error.downcast_ref::<super::task_sync_sync::CompletionImportRefusal>()
         });
+        let mut completed_acceptance_tasks = if let Some(refusal) = completion_refusal {
+            refusal.acceptance_map()
+        } else {
+            BTreeMap::new()
+        };
+        if local_parent != incoming_parent {
+            let mut excluded = if validation_base.is_none() || opening.held.is_some() {
+                conflicted_task_ids.clone()
+            } else {
+                BTreeSet::new()
+            };
+            excluded.extend(omitted.iter().copied());
+            excluded.extend(
+                opening
+                    .held
+                    .as_ref()
+                    .and_then(|h| h.held_tasks())
+                    .into_iter()
+                    .flatten(),
+            );
+            excluded.extend(completed_acceptance_tasks.keys().copied());
+            if let Some(refusal) = completion_refusal {
+                excluded.extend(refusal.all_task_ids());
+            }
+            let extra_detected =
+                super::task_sync_completion::detect_clean_merged_acceptance_conflicts(
+                    code_checkout,
+                    project,
+                    sync_ref,
+                    local_parent,
+                    incoming_parent,
+                    &materialized_files,
+                    &excluded,
+                )?;
+            let mut has_selected_completion = completion_refusal
+                .is_some_and(|refusal| refusal.kind.is_completion())
+                || completed_acceptance_tasks
+                    .values()
+                    .any(|kind| kind.is_completion())
+                || extra_detected
+                    .values()
+                    .any(|kind| kind.is_acceptance() && kind.is_completion());
+            for (id, kind) in extra_detected {
+                if validation.is_none() || kind.is_acceptance() {
+                    completed_acceptance_tasks.insert(id, kind);
+                } else if !has_selected_completion {
+                    has_selected_completion = true;
+                    completed_acceptance_tasks.insert(id, kind);
+                }
+            }
+        }
+        if !completed_acceptance_tasks.is_empty() {
+            let existing: BTreeSet<WorkId> = tasks
+                .iter()
+                .chain(validation.iter().flat_map(|v| v.tasks.iter()))
+                .filter_map(|row| git::task_path(&row.path()).ok())
+                .collect();
+            let known_base = if opening.held.is_none() {
+                validation_base
+            } else {
+                None
+            };
+            let extra = super::task_sync_sync::completed_acceptance_comparison_rows(
+                code_checkout,
+                project,
+                known_base,
+                if opening.held.is_some() {
+                    local_parent
+                } else {
+                    merge_operand
+                },
+                incoming_parent,
+                &completed_acceptance_tasks,
+                &existing,
+            )?;
+            tasks.extend(extra);
+            git::GitTaskConflict::annotate_completed_refusals(
+                &mut tasks,
+                &completed_acceptance_tasks,
+            );
+        }
+        let has_refused_completion = completion_refusal
+            .is_some_and(|refusal| refusal.kind.is_completion())
+            || completed_acceptance_tasks
+                .values()
+                .any(|kind| kind.is_completion());
         let mut state = SyncConflictState {
             invocation: default_invocation(),
             schema_version: CONFLICT_STATE_SCHEMA_VERSION,
@@ -2889,57 +3112,51 @@ pub(super) async fn open_isolated_conflict(
             comparison: Some(ConflictComparison {
                 validation_base: validation_base.map(str::to_owned),
                 constraint: validation.as_ref().map(|input| OpeningConstraint::classify(input.error)),
-                unsupported_completion_task: completion_refusal.map(|refusal| refusal.task),
+                unsupported_completion_task: completion_refusal
+                    .filter(|refusal| refusal.kind.is_completion())
+                    .map(|refusal| refusal.task),
+                additional_completion_tasks: completion_refusal.map_or_else(
+                    BTreeSet::new,
+                    super::task_sync_sync::CompletionImportRefusal::additional_completion_tasks,
+                ),
+                completed_acceptance_tasks,
+                other_validation_failure: validation.is_some()
+                    && completion_refusal.is_none_or(
+                        super::task_sync_sync::CompletionImportRefusal::has_other_blockers,
+                    ),
+                other_blocking_tasks: completion_refusal.map_or_else(
+                    BTreeSet::new,
+                    |refusal| refusal.other_blocking_tasks.clone(),
+                ),
+                other_blocker_details: completion_refusal.map_or_else(
+                    BTreeMap::new,
+                    |refusal| refusal.other_blocker_details.clone(),
+                ),
                 other_unapplied_tasks: completion_refusal
                     .map(|refusal| refusal.other_unapplied_tasks)
                     .filter(|&count| count != 0),
-                shallow: if completion_refusal.is_some() {
+                shallow: if has_refused_completion {
                     Some(std::str::from_utf8(shallow_bytes.unwrap_or_default())?.to_owned())
                 } else {
                     shallow_bytes.map(std::str::from_utf8).transpose()?.map(str::to_owned)
                 },
                 recorded_history: true,
-                omitted: if local_parent == merge_operand || opening.held.is_some() {
-                    BTreeSet::new()
-                } else {
-                    super::task_sync_sync::changed_task_paths(code_checkout, local_parent, merge_operand)?
-                        .iter()
-                        .map(|path| git::task_path(path))
-                        .collect::<Result<_>>()?
-                },
+                omitted,
             }),
             created_at: Utc::now(),
         };
-        if let Some(input) = validation && completion_refusal.is_some() {
-            let limits = ScanByteBudgets::for_opening();
-            if let Some(id) = state.refused_completion()
-                && let Some(parents) = input.tasks.iter().find_map(|row| row.parent_text(id))
-                && let Some(file) = materialized_files.get_mut(&format!("tasks/{}.json", id.0))
-            {
-                super::task_sync_completion::mark_refused_file(file, parents)?;
-                ensure!(file.len() as u64 <= limits.text_file,
-                    "completion comparison exceeds the conflict file limit");
-            }
-            // The envelope was settled before admission, even if a pending
-            // restoration excludes the refused task from explicit choice.
-            if let Some(tree) = input.resolved_envelope_tree {
-                let envelope = git::query(
-                    code_checkout,
-                    &["cat-file", "blob", &format!("{tree}:.engram/project.json")],
-                    false,
-                    None,
-                    crate::task_sync::data_worktree::QUERY_BOUND,
-                )?;
-                ensure!(envelope.len() as u64 <= limits.text_file,
-                    "selected project envelope exceeds the conflict file limit");
-                materialized_files.insert("project.json".to_owned(), envelope);
-            }
-            let total: u64 = materialized_files.iter()
-                .filter(|(path, _)| !path.starts_with("evidence/"))
-                .map(|(_, bytes)| bytes.len() as u64)
-                .sum();
-            ensure!(total <= limits.text_total,
-                "completion comparison exceeds the conflict directory limit");
+        let refused_completions = state.refused_completions();
+        if !refused_completions.is_empty()
+            || (validation.is_some() && completion_refusal.is_some())
+        {
+            mark_refused_completion_files(
+                code_checkout,
+                &refused_completions,
+                validation.as_ref(),
+                completion_refusal.is_some(),
+                &tasks,
+                &mut materialized_files,
+            )?;
         }
 
         #[cfg(test)]
@@ -3142,13 +3359,13 @@ where
             )
         })?;
 
-    let choice = state.refused_completion();
-    let choice_path = choice.map(|id| format!("tasks/{}.json", id.0));
-    let mut scan = scan_verified_worktree(
-        &wt_handle,
-        ScanByteBudgets::for_resolution(),
-        choice_path.as_deref(),
-    )?;
+    let choice_paths: BTreeMap<String, WorkId> = state
+        .refused_completions()
+        .into_iter()
+        .map(|id| (format!("tasks/{}.json", id.0), id))
+        .collect();
+    let mut scan =
+        scan_verified_worktree(&wt_handle, ScanByteBudgets::for_resolution(), &choice_paths)?;
     ensure!(
         scan.extras.is_empty(),
         "conflict directory {} has unexpected files outside .engram/: {}; remove them and retry `{resolve_cmd}`",
@@ -3232,8 +3449,8 @@ where
         }
     }
 
-    if let Some(id) = choice {
-        scan.fit_completion_choice().map_err(|reason| {
+    if !choice_paths.is_empty() {
+        scan.fit_completion_choice().map_err(|(id, reason)| {
             super::task_sync_completion::InvalidChoice::retry(state, id, reason)
         })?;
     }
@@ -3542,11 +3759,16 @@ fn ensure_no_conflict_markers(
     };
     let path = format!(".engram/{relative}");
     let recorded = if relative == "project.json" {
-        // Saved admission editors may still contain envelope markers.
-        state.refused_completion()
+        // Only editors materialized by admission may contain re-materialized
+        // envelope markers attributed to a refused completion task.
+        state
+            .comparison
+            .as_ref()
+            .filter(|c| c.validation_base.is_some())
+            .and_then(|_| state.refused_completions().into_iter().next())
     } else {
         git::task_path(&path).ok().filter(|&id| {
-            state.refused_completion() == Some(id)
+            state.refused_completions().contains(&id)
                 || state.conflicted_paths.contains(&path)
                 || state
                     .additional_task_conflicts
@@ -3680,14 +3902,19 @@ mod tests {
         let path = format!("tasks/{}.json", task.id.0);
         let file = home.path().join(".engram").join(&path);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let scan =
-            |choice| scan_verified_worktree(&root, ScanByteBudgets::for_resolution(), choice);
+        let empty_choices = std::collections::BTreeMap::new();
+        let selected_choices = std::collections::BTreeMap::from([(path.clone(), task.id)]);
         for (pair, expected) in [(ours, "first"), (theirs, "other")] {
             let resolved = format!("{start}{pair}{end}");
             assert!(resolved.len() as u64 > limit);
             std::fs::write(&file, &resolved).unwrap();
-            assert!(scan(None).is_err());
-            let mut selected = scan(Some(&path)).unwrap();
+            assert!(
+                scan_verified_worktree(&root, ScanByteBudgets::for_resolution(), &empty_choices)
+                    .is_err()
+            );
+            let mut selected =
+                scan_verified_worktree(&root, ScanByteBudgets::for_resolution(), &selected_choices)
+                    .unwrap();
             selected.fit_completion_choice().unwrap();
             let admitted = &selected.engram_files[&path];
             assert_eq!(admitted.len() as u64, limit);
@@ -3697,14 +3924,58 @@ mod tests {
             assert_eq!(doc.completion.unwrap().actor.actor_id, expected);
         }
         // Account for the rest of a full tree without creating 127 MiB of siblings.
-        let mut full = scan(Some(&path)).unwrap();
+        let mut full =
+            scan_verified_worktree(&root, ScanByteBudgets::for_resolution(), &selected_choices)
+                .unwrap();
         full.text_total_bytes = ScanByteBudgets::for_resolution().text_total - limit + 1;
         assert!(full.fit_completion_choice().is_err());
+
+        // Two choice files where the second fits the per-file cap while pretty
+        // (so Pass 1 leaves it pretty-printed), yet their combined post-Pass-1
+        // size exceeds the aggregate budget until Pass 2 compacts the second
+        // file across the choice set.
+        let second_id = crate::WorkId::new();
+        let second_path = format!("tasks/{}.json", second_id.0);
+        let second_file = home.path().join(".engram").join(&second_path);
+        let first_pretty = format!("{start}{ours}{end}");
+        let mut second_task = task.clone();
+        second_task.id = second_id;
+        second_task.labels = vec!["a".into(), "b".into()];
+        second_task.completion.as_mut().unwrap().summary = "short".into();
+        let second_pretty = serde_json::to_vec_pretty(&second_task).unwrap();
+        let second_compact = serde_json::to_vec(&second_task).unwrap();
+        assert!(second_pretty.len() as u64 <= limit);
+        assert!(second_pretty.len() > second_compact.len());
+        std::fs::write(&file, &first_pretty).unwrap();
+        std::fs::write(&second_file, &second_pretty).unwrap();
+        let pair_choices = std::collections::BTreeMap::from([
+            (path.clone(), task.id),
+            (second_path.clone(), second_id),
+        ]);
+        let mut pair_scan =
+            scan_verified_worktree(&root, ScanByteBudgets::for_resolution(), &pair_choices)
+                .unwrap();
+        let combined_compact = limit + second_compact.len() as u64;
+        pair_scan.text_total_bytes =
+            ScanByteBudgets::for_resolution().text_total - combined_compact;
+        pair_scan.fit_completion_choice().unwrap();
+        assert_eq!(pair_scan.engram_files[&path].len() as u64, limit);
+        assert_eq!(
+            pair_scan.engram_files[&second_path].len(),
+            second_compact.len()
+        );
+        std::fs::remove_file(&second_file).unwrap();
+
         task.completion.as_mut().unwrap().summary.push('x');
         let too_large = serde_json::to_vec(&task).unwrap();
         assert_eq!(too_large.len() as u64, limit + 1);
         std::fs::write(&file, too_large).unwrap();
-        assert!(scan(Some(&path)).unwrap().fit_completion_choice().is_err());
+        assert!(
+            scan_verified_worktree(&root, ScanByteBudgets::for_resolution(), &selected_choices)
+                .unwrap()
+                .fit_completion_choice()
+                .is_err()
+        );
     }
 
     #[test]

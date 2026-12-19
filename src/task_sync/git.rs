@@ -9,9 +9,16 @@ mod snapshot;
 
 #[cfg(test)]
 pub(crate) use delta::take_blob_reads;
+#[cfg(test)]
+pub(crate) use delta::with_choice_batch_chunk_limit;
 pub use delta::{
     ChangedTask, CommitTaskDelta, VerifiedTaskDelta, read_rooted_task_diff, read_task_delta,
     read_tasks_at, read_verified_task_delta,
+};
+pub(crate) use delta::{
+    ChoiceAcceptanceSummary, ImportTaskSelection, ResolutionMergeTasks,
+    read_choice_acceptance_batch_until, read_choice_tasks_at, read_import_task_selection,
+    read_resolution_merge_tasks, read_resolution_task_proof_at, read_tasks_with_sizes_at,
 };
 pub(crate) use delta::{
     ExportParentPaths, FolderTaskSelection, GitTaskConflict, TaskLink, TaskLinks, absent_task_ids,
@@ -19,10 +26,6 @@ pub(crate) use delta::{
     memory_merge_local_parent_retirements, memory_publication_retirements, read_folder_task_delta,
     read_legacy_writes, read_unmerged_task_text_in_env, require_immutable_memory_revisions,
     require_sole_parent, task_links, task_merge_delta, task_path, with_task_links,
-};
-pub(crate) use delta::{
-    ImportTaskSelection, ResolutionMergeTasks, read_choice_tasks_at, read_import_task_selection,
-    read_resolution_merge_tasks, read_resolution_task_proof_at, read_tasks_with_sizes_at,
 };
 #[cfg(test)]
 pub(crate) use evidence::decode_selected_pack;
@@ -49,7 +52,10 @@ pub(crate) use query::test_clock::PendingQuery;
 pub(crate) use query::wait_until_exit;
 pub(crate) use query::{
     MAX_LISTING_BYTES, batch_blobs_observed, batch_path_metadata, ignored_paths,
-    run_listing_observed as query_listing,
+    run_full_history_until as query_full_history_until,
+    run_listing_full_history_until_with_input as query_listing_full_history_until_with_input,
+    run_listing_observed as query_listing, stream_full_history_lines_until_with_input,
+    stream_full_history_records_until,
 };
 pub(crate) use snapshot::observe_commit;
 pub use snapshot::read_memory_snapshot;

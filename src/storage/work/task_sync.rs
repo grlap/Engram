@@ -108,6 +108,156 @@ pub struct TaskSyncImportResult {
     pub tasks: Vec<TaskSyncTaskResult>,
 }
 
+/// Typed classification of a resolvable completed-task field conflict refused
+/// during task-sync folder admission.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletedTaskConflictKind {
+    Completion,
+    Acceptance,
+    AcceptanceBindings,
+    AcceptanceAndBindings,
+    CompletionAndAcceptance,
+    CompletionAndAcceptanceBindings,
+    CompletionAndAcceptanceAndBindings,
+}
+
+impl CompletedTaskConflictKind {
+    #[must_use]
+    pub const fn from_completed_acceptance_diff(
+        acceptance_changed: bool,
+        bindings_changed: bool,
+    ) -> Option<Self> {
+        match (acceptance_changed, bindings_changed) {
+            (true, true) => Some(Self::AcceptanceAndBindings),
+            (true, false) => Some(Self::Acceptance),
+            (false, true) => Some(Self::AcceptanceBindings),
+            (false, false) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_completion(self) -> bool {
+        matches!(
+            self,
+            Self::Completion
+                | Self::CompletionAndAcceptance
+                | Self::CompletionAndAcceptanceBindings
+                | Self::CompletionAndAcceptanceAndBindings
+        )
+    }
+
+    #[must_use]
+    pub const fn is_acceptance(self) -> bool {
+        matches!(
+            self,
+            Self::Acceptance
+                | Self::AcceptanceBindings
+                | Self::AcceptanceAndBindings
+                | Self::CompletionAndAcceptance
+                | Self::CompletionAndAcceptanceBindings
+                | Self::CompletionAndAcceptanceAndBindings
+        )
+    }
+
+    #[must_use]
+    pub const fn is_acceptance_only(self) -> bool {
+        self.is_acceptance() && !self.is_completion()
+    }
+
+    #[must_use]
+    pub const fn acceptance_only(self) -> Option<Self> {
+        match self {
+            Self::Completion => None,
+            Self::Acceptance | Self::CompletionAndAcceptance => Some(Self::Acceptance),
+            Self::AcceptanceBindings | Self::CompletionAndAcceptanceBindings => {
+                Some(Self::AcceptanceBindings)
+            }
+            Self::AcceptanceAndBindings | Self::CompletionAndAcceptanceAndBindings => {
+                Some(Self::AcceptanceAndBindings)
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn with_completion(self) -> Self {
+        match self {
+            Self::Completion => Self::Completion,
+            Self::Acceptance | Self::CompletionAndAcceptance => Self::CompletionAndAcceptance,
+            Self::AcceptanceBindings | Self::CompletionAndAcceptanceBindings => {
+                Self::CompletionAndAcceptanceBindings
+            }
+            Self::AcceptanceAndBindings | Self::CompletionAndAcceptanceAndBindings => {
+                Self::CompletionAndAcceptanceAndBindings
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Completion => "unsupported_fields",
+            Self::Acceptance | Self::AcceptanceBindings | Self::AcceptanceAndBindings => {
+                "completed_acceptance_conflict"
+            }
+            Self::CompletionAndAcceptance
+            | Self::CompletionAndAcceptanceBindings
+            | Self::CompletionAndAcceptanceAndBindings => {
+                "unsupported_fields,completed_acceptance_conflict"
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn field_label(self) -> &'static str {
+        match self {
+            Self::Completion => "completion",
+            Self::Acceptance => "acceptance",
+            Self::AcceptanceBindings => "acceptance_bindings",
+            Self::AcceptanceAndBindings => "acceptance,acceptance_bindings",
+            Self::CompletionAndAcceptance => "completion,acceptance",
+            Self::CompletionAndAcceptanceBindings => "completion,acceptance_bindings",
+            Self::CompletionAndAcceptanceAndBindings => "completion,acceptance,acceptance_bindings",
+        }
+    }
+
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Completion => {
+                "the importer cannot apply the incoming change to completion metadata"
+            }
+            Self::Acceptance => {
+                "the importer requires conflict resolution before changing acceptance criteria on a completed task"
+            }
+            Self::AcceptanceBindings => {
+                "the importer requires conflict resolution before changing acceptance bindings on a completed task"
+            }
+            Self::AcceptanceAndBindings => {
+                "the importer requires conflict resolution before changing acceptance criteria and bindings on a completed task"
+            }
+            Self::CompletionAndAcceptance => {
+                "the importer requires conflict resolution before changing completion metadata and acceptance criteria on a completed task"
+            }
+            Self::CompletionAndAcceptanceBindings => {
+                "the importer requires conflict resolution before changing completion metadata and acceptance bindings on a completed task"
+            }
+            Self::CompletionAndAcceptanceAndBindings => {
+                "the importer requires conflict resolution before changing completion metadata, acceptance criteria, and bindings on a completed task"
+            }
+        }
+    }
+}
+
+/// Static metadata-only `(reason, field)` detail for one non-typed blocker on a
+/// refused task-sync import row (never containing free-form user text).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TaskSyncBlockerDetail {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
 /// One requested task change, including changes left for a later import.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TaskSyncTaskResult {
@@ -117,6 +267,22 @@ pub struct TaskSyncTaskResult {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_conflict: Option<CompletedTaskConflictKind>,
+    /// Static metadata-only blocker details for non-typed blockers on this
+    /// refused task (never containing free-form user text).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_blockers: Vec<TaskSyncBlockerDetail>,
+}
+
+impl TaskSyncTaskResult {
+    #[must_use]
+    pub fn completed_conflict_kind(&self) -> Option<CompletedTaskConflictKind> {
+        if self.status != TaskSyncTaskStatus::Refused {
+            return None;
+        }
+        self.completed_conflict
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -22,16 +22,19 @@ use sha2::Digest;
 mod verified;
 mod written;
 
+#[cfg(test)]
+pub(crate) use verified::with_choice_batch_chunk_limit;
 pub use verified::{
     ChangedTask, VerifiedTaskDelta, read_rooted_task_diff, read_tasks_at, read_verified_task_delta,
 };
 pub(crate) use verified::{
-    FolderTaskSelection, GitTaskConflict, absent_task_ids, read_folder_task_delta,
-    read_unmerged_task_text_in_env, require_sole_parent,
+    ChoiceAcceptanceSummary, ImportTaskSelection, ResolutionMergeTasks,
+    read_choice_acceptance_batch_until, read_choice_tasks_at, read_import_task_selection,
+    read_resolution_merge_tasks, read_resolution_task_proof_at, read_tasks_with_sizes_at,
 };
 pub(crate) use verified::{
-    ImportTaskSelection, ResolutionMergeTasks, read_choice_tasks_at, read_import_task_selection,
-    read_resolution_merge_tasks, read_resolution_task_proof_at, read_tasks_with_sizes_at,
+    FolderTaskSelection, GitTaskConflict, absent_task_ids, read_folder_task_delta,
+    read_unmerged_task_text_in_env, require_sole_parent,
 };
 pub(crate) use written::read_legacy_writes;
 

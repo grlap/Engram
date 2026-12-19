@@ -9,7 +9,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -45,6 +45,10 @@ pub struct ChangedTask {
 #[derive(serde::Serialize)]
 pub(crate) struct GitTaskConflict {
     task: WorkId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
     base: Option<String>,
     local: Option<String>,
     incoming: Option<String>,
@@ -57,6 +61,10 @@ pub(crate) struct GitTaskConflict {
 #[derive(serde::Serialize)]
 pub(crate) struct TerminalGitTaskConflict {
     task: WorkId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
     operands_omitted: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     held: Option<Box<TerminalGitTaskConflict>>,
@@ -72,12 +80,84 @@ impl GitTaskConflict {
     pub(crate) fn for_terminal_json(&self) -> TerminalGitTaskConflict {
         TerminalGitTaskConflict {
             task: self.task,
+            reason: self.reason.clone(),
+            field: self.field.clone(),
             operands_omitted: "metadata_only",
             held: self
                 .held
                 .as_deref()
                 .map(Self::for_terminal_json)
                 .map(Box::new),
+        }
+    }
+
+    /// Combine a typed completed-task refusal with an optional coexisting
+    /// static non-typed blocker detail on the same task without duplicating
+    /// reason codes or field tokens.
+    pub(crate) fn combine_refusal_labels(
+        kind: crate::storage::CompletedTaskConflictKind,
+        other: Option<&crate::storage::TaskSyncBlockerDetail>,
+    ) -> (String, String) {
+        let mut reasons: Vec<&str> = Vec::new();
+        let mut fields: Vec<&str> = Vec::new();
+        if let Some(other) = other {
+            for r in other.reason.split(',') {
+                if !r.is_empty() && !reasons.contains(&r) {
+                    reasons.push(r);
+                }
+            }
+            if let Some(of) = &other.field {
+                for f in of.split(',') {
+                    if !f.is_empty() && !fields.contains(&f) {
+                        fields.push(f);
+                    }
+                }
+            }
+        }
+        for r in kind.code().split(',') {
+            if !r.is_empty() && !reasons.contains(&r) {
+                reasons.push(r);
+            }
+        }
+        for f in kind.field_label().split(',') {
+            if !f.is_empty() && !fields.contains(&f) {
+                fields.push(f);
+            }
+        }
+        (reasons.join(","), fields.join(","))
+    }
+
+    /// Annotate comparison rows with their exact typed completed-task refusal
+    /// code and field label while leaving unrelated rows untouched.
+    pub(crate) fn annotate_completed_refusals(
+        tasks: &mut [Self],
+        kinds: &BTreeMap<WorkId, crate::storage::CompletedTaskConflictKind>,
+    ) {
+        let empty = BTreeMap::new();
+        Self::annotate_completed_and_other_refusals(tasks, kinds, &empty);
+    }
+
+    /// Annotate comparison rows with both typed completed-task refusal metadata
+    /// and any coexisting static non-typed blocker classifications so opening
+    /// and redisplay preserve both blockers on the same or separate tasks.
+    pub(crate) fn annotate_completed_and_other_refusals(
+        tasks: &mut [Self],
+        kinds: &BTreeMap<WorkId, crate::storage::CompletedTaskConflictKind>,
+        other_blockers: &BTreeMap<WorkId, crate::storage::TaskSyncBlockerDetail>,
+    ) {
+        for row in tasks {
+            match (kinds.get(&row.task), other_blockers.get(&row.task)) {
+                (Some(&kind), other) => {
+                    let (reason, field) = Self::combine_refusal_labels(kind, other);
+                    row.reason = Some(reason);
+                    row.field = Some(field);
+                }
+                (None, Some(detail)) => {
+                    row.reason = Some(detail.reason.clone());
+                    row.field.clone_from(&detail.field);
+                }
+                (None, None) => {}
+            }
         }
     }
 
@@ -91,10 +171,24 @@ impl GitTaskConflict {
         local: &str,
         incoming: &str,
         paths: &BTreeSet<String>,
-        refused_completion: Option<WorkId>,
+        required_tasks: &BTreeSet<WorkId>,
+    ) -> Result<Vec<Self>> {
+        Self::comparison_inputs(repo, project, Some(base), local, incoming, paths, |id| {
+            required_tasks.contains(&id)
+        })
+    }
+
+    pub(crate) fn validation_inputs_optional_base(
+        repo: &Path,
+        project: &ProjectId,
+        base: Option<&str>,
+        local: &str,
+        incoming: &str,
+        paths: &BTreeSet<String>,
+        required_tasks: &BTreeSet<WorkId>,
     ) -> Result<Vec<Self>> {
         Self::comparison_inputs(repo, project, base, local, incoming, paths, |id| {
-            Some(id) == refused_completion
+            required_tasks.contains(&id)
         })
     }
 
@@ -108,13 +202,13 @@ impl GitTaskConflict {
         incoming: &str,
         paths: &BTreeSet<String>,
     ) -> Result<Vec<Self>> {
-        Self::comparison_inputs(repo, project, base, local, incoming, paths, |_| true)
+        Self::comparison_inputs(repo, project, Some(base), local, incoming, paths, |_| true)
     }
 
     fn comparison_inputs(
         repo: &Path,
         project: &ProjectId,
-        base: &str,
+        base: Option<&str>,
         local: &str,
         incoming: &str,
         paths: &BTreeSet<String>,
@@ -135,7 +229,10 @@ impl GitTaskConflict {
         };
         let local = read(local)?;
         let incoming = read(incoming)?;
-        let base = read(base)?;
+        let base: BTreeMap<WorkId, Option<TaskDocument>> = match base {
+            Some(commit) => read(commit)?,
+            None => ids.iter().copied().map(|id| (id, None)).collect(),
+        };
         let render =
             |doc: &Option<TaskDocument>| doc.as_ref().map(serde_json::to_string_pretty).transpose();
         base.into_iter()
@@ -163,6 +260,8 @@ impl GitTaskConflict {
             .map(|(task, before)| {
                 Ok(Self {
                     task,
+                    reason: None,
+                    field: None,
                     base: render(&before)?,
                     local: render(&local[&task])?,
                     incoming: render(&incoming[&task])?,
@@ -185,11 +284,12 @@ impl GitTaskConflict {
         format!(".engram/tasks/{}.json", self.task.0)
     }
 
-    pub(crate) fn parent_text(&self, id: WorkId) -> Option<(&str, &str)> {
-        if self.task != id {
-            return None;
-        }
-        Some((self.local.as_deref()?, self.incoming.as_deref()?))
+    /// Index `(local, incoming)` task text once by UUID so multi-task refusal
+    /// checks and marker materialization run in O(N log N) rather than O(K*N).
+    pub(crate) fn parent_text_by_task(rows: &[Self]) -> BTreeMap<WorkId, (&str, &str)> {
+        rows.iter()
+            .filter_map(|row| Some((row.task, (row.local.as_deref()?, row.incoming.as_deref()?))))
+            .collect()
     }
 
     /// Check both original Git stages and the selected document against
@@ -376,6 +476,8 @@ fn conflict_stage_rows(
                 task,
                 GitTaskConflict {
                     task,
+                    reason: None,
+                    field: None,
                     base,
                     local,
                     incoming,
@@ -1182,7 +1284,310 @@ pub(crate) fn read_choice_tasks_at(
     commit: &str,
     ids: &BTreeSet<WorkId>,
 ) -> Result<BTreeMap<WorkId, TaskDocument>> {
-    let reader = Reader::bounded(repository, project, crate::operation_time::MINIMUM)?;
+    read_choice_tasks_at_bounded(
+        repository,
+        project,
+        commit,
+        ids,
+        crate::operation_time::MINIMUM,
+    )
+}
+
+/// Minimal completed-task acceptance summary retained from historical choice
+/// verification so multi-chunk catch-ups discard raw blob bytes and full
+/// `TaskDocument` bodies after each bounded `Reader::blobs` chunk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChoiceAcceptanceSummary {
+    pub(crate) lifecycle: crate::WorkLifecycle,
+    pub(crate) acceptance: Vec<String>,
+    pub(crate) acceptance_bindings: Vec<crate::domain::AcceptanceBinding>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHOICE_BATCH_CHUNK_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_DELTA_BYTES) };
+}
+
+fn choice_batch_chunk_limit() -> usize {
+    #[cfg(test)]
+    {
+        CHOICE_BATCH_CHUNK_LIMIT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_DELTA_BYTES
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_choice_batch_chunk_limit<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Guard(usize);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CHOICE_BATCH_CHUNK_LIMIT.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = CHOICE_BATCH_CHUNK_LIMIT.with(|cell| cell.replace(limit));
+    let _guard = Guard(previous);
+    run()
+}
+
+/// Batch-read historical choice acceptance summaries across many commits in
+/// O(1) Git subprocesses (`cat-file --batch-check` + chunked `Reader::blobs`),
+/// decoding project envelopes first, then consuming each bounded task blob
+/// chunk and discarding raw bytes and full documents immediately after
+/// extracting `ChoiceAcceptanceSummary`.
+pub(crate) fn read_choice_acceptance_batch_until(
+    repository: &Path,
+    project: &ProjectId,
+    requests: &BTreeMap<String, BTreeSet<WorkId>>,
+    deadline: Instant,
+) -> Result<BTreeMap<String, BTreeMap<WorkId, ChoiceAcceptanceSummary>>> {
+    let commits: Vec<&str> = requests
+        .iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(commit, _)| commit.as_str())
+        .collect();
+    if commits.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    for &commit in &commits {
+        task_sync::ledger::oid(commit)?;
+    }
+
+    enum Spec<'a> {
+        Envelope(&'a str),
+        Task(&'a str, WorkId),
+    }
+
+    let mut specs: Vec<(String, Spec<'_>)> = Vec::new();
+    for &commit in &commits {
+        specs.push((
+            format!("{commit}:.engram/project.json"),
+            Spec::Envelope(commit),
+        ));
+        for &id in &requests[commit] {
+            specs.push((
+                format!("{commit}:.engram/tasks/{}.json", id.0),
+                Spec::Task(commit, id),
+            ));
+        }
+    }
+
+    let mut commit_env_oid: BTreeMap<&str, String> = BTreeMap::new();
+    let mut env_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut task_blob_oids: Vec<(&str, WorkId, String)> = Vec::new();
+    let mut task_sizes: BTreeMap<String, u64> = BTreeMap::new();
+
+    // Chunk `--batch-check` stdin well below `MAX_LISTING_BYTES` so large
+    // multi-commit catch-ups never exceed stdin/stdout bounds.
+    const CHECK_CHUNK_INPUT_BYTES: usize = 4 * 1024 * 1024;
+    let mut start = 0;
+    while start < specs.len() {
+        let mut input = String::new();
+        let mut end = start;
+        while end < specs.len() {
+            let line_len = specs[end].0.len() + 1;
+            if end > start && input.len() + line_len > CHECK_CHUNK_INPUT_BYTES {
+                break;
+            }
+            input.push_str(&specs[end].0);
+            input.push('\n');
+            end += 1;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "local Git query deadline exceeded");
+        let meta_out = super::super::batch_path_metadata(
+            repository,
+            input.as_bytes(),
+            remaining,
+            super::super::MAX_LISTING_BYTES,
+        )?;
+        let meta_text = std::str::from_utf8(&meta_out)?;
+        let mut lines = meta_text.lines();
+        for (spec_str, kind) in &specs[start..end] {
+            let line = lines
+                .next()
+                .context("truncated git cat-file --batch-check output")?;
+            if let Some(missing_prefix) = line.strip_suffix(" missing")
+                && missing_prefix == spec_str
+            {
+                // Unusable or missing historical envelope/task content omits
+                // only that historical commit/task from the batch: marker reads
+                // fail closed and intervening reads treat it as a candidate
+                // mismatch whose relevance is decided by per-marker ancestry.
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let (Some(oid), Some(obj_type), Some(size_str), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err(TaskSyncRefusal::InvalidGraph
+                    .invalid("unexpected git cat-file --batch-check line")
+                    .into());
+            };
+            task_sync::ledger::oid(oid)?;
+            let size: u64 = size_str
+                .parse()
+                .context("invalid blob size from git cat-file --batch-check")?;
+            if obj_type != "blob" || size > directory::MAX_FILE_BYTES {
+                continue;
+            }
+            match *kind {
+                Spec::Envelope(commit) => {
+                    commit_env_oid.insert(commit, oid.to_owned());
+                    env_sizes.entry(oid.to_owned()).or_insert(size);
+                }
+                Spec::Task(commit, id) => {
+                    task_blob_oids.push((commit, id, oid.to_owned()));
+                    task_sizes.entry(oid.to_owned()).or_insert(size);
+                }
+            }
+        }
+        anyhow::ensure!(
+            lines.next().is_none(),
+            "extra lines in git cat-file --batch-check output"
+        );
+        start = end;
+    }
+
+    let chunk_limit = choice_batch_chunk_limit();
+
+    // Decode unique project envelopes first, discarding raw envelope bytes
+    // after each chunk so only `notes_included: bool` is retained per envelope.
+    let env_list: Vec<(&str, u64)> = env_sizes
+        .iter()
+        .map(|(oid, &size)| (oid.as_str(), size))
+        .collect();
+    let mut env_notes_included: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut e_start = 0;
+    while e_start < env_list.len() {
+        let mut e_end = e_start;
+        let mut chunk_bytes = 0usize;
+        while e_end < env_list.len() {
+            let sz = usize::try_from(env_list[e_end].1).unwrap_or(usize::MAX);
+            if e_end > e_start && chunk_bytes.saturating_add(sz) > chunk_limit {
+                break;
+            }
+            chunk_bytes = chunk_bytes.saturating_add(sz);
+            e_end += 1;
+        }
+        let wanted: Vec<(&str, &str)> = env_list[e_start..e_end]
+            .iter()
+            .map(|&(oid, _)| (oid, ".engram/project.json"))
+            .collect();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "local Git query deadline exceeded");
+        let reader = Reader::bounded(repository, project, remaining)?;
+        let bodies = reader.blobs(&wanted)?;
+        for ((oid, _), bytes) in wanted.into_iter().zip(bodies) {
+            // An invalid or mismatched historical envelope disqualifies only
+            // commits carrying that envelope (treated as missing/mismatch by
+            // callers); genuine Git I/O failures still propagate above.
+            if let Ok(basis) = super::decode_folder_basis(&bytes, project) {
+                env_notes_included.insert(oid, basis.profile.include_notes);
+            }
+        }
+        e_start = e_end;
+    }
+
+    // Group task consumers by deduplicated blob OID so each unique task blob
+    // is fetched, decoded, validated, and discarded within its own chunk,
+    // retaining only `ChoiceAcceptanceSummary`.
+    let mut blob_consumers: BTreeMap<&str, BTreeSet<(bool, WorkId)>> = BTreeMap::new();
+    for &(commit, id, ref blob_oid) in &task_blob_oids {
+        let Some(env_oid) = commit_env_oid.get(commit) else {
+            continue;
+        };
+        let Some(&notes_included) = env_notes_included.get(env_oid.as_str()) else {
+            continue;
+        };
+        blob_consumers
+            .entry(blob_oid.as_str())
+            .or_default()
+            .insert((notes_included, id));
+    }
+    let task_list: Vec<(&str, u64)> = task_sizes
+        .iter()
+        .filter(|(oid, _)| blob_consumers.contains_key(oid.as_str()))
+        .map(|(oid, &size)| (oid.as_str(), size))
+        .collect();
+    let mut summary_by_key: BTreeMap<(bool, &str, WorkId), ChoiceAcceptanceSummary> =
+        BTreeMap::new();
+    let mut t_start = 0;
+    while t_start < task_list.len() {
+        let mut t_end = t_start;
+        let mut chunk_bytes = 0usize;
+        while t_end < task_list.len() {
+            let sz = usize::try_from(task_list[t_end].1).unwrap_or(usize::MAX);
+            if t_end > t_start && chunk_bytes.saturating_add(sz) > chunk_limit {
+                break;
+            }
+            chunk_bytes = chunk_bytes.saturating_add(sz);
+            t_end += 1;
+        }
+        let wanted: Vec<(&str, &str)> = task_list[t_start..t_end]
+            .iter()
+            .map(|&(oid, _)| (oid, ".engram/tasks"))
+            .collect();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "local Git query deadline exceeded");
+        let reader = Reader::bounded(repository, project, remaining)?;
+        let bodies = reader.blobs(&wanted)?;
+        for ((blob_oid, _), bytes) in wanted.into_iter().zip(bodies) {
+            let Some(consumers) = blob_consumers.get(blob_oid) else {
+                continue;
+            };
+            for &(notes_included, id) in consumers {
+                let profile = task_sync::ProjectDocument {
+                    format: task_sync::FORMAT.into(),
+                    project_id: project.clone(),
+                    notes_included,
+                };
+                // Invalid historical content disqualifies only this task as
+                // evidence. Git, structure and size checks above still fail the read.
+                if let Ok(doc) = document(&bytes, id)
+                    && task_sync::validate_selected_documents(&profile, [&doc]).is_ok()
+                {
+                    summary_by_key.insert(
+                        (notes_included, blob_oid, id),
+                        ChoiceAcceptanceSummary {
+                            lifecycle: doc.lifecycle,
+                            acceptance: doc.acceptance,
+                            acceptance_bindings: doc.acceptance_bindings,
+                        },
+                    );
+                }
+            }
+        }
+        t_start = t_end;
+    }
+
+    let mut out: BTreeMap<String, BTreeMap<WorkId, ChoiceAcceptanceSummary>> = BTreeMap::new();
+    for &(commit, id, ref blob_oid) in &task_blob_oids {
+        let Some(env_oid) = commit_env_oid.get(commit) else {
+            continue;
+        };
+        let Some(&notes_included) = env_notes_included.get(env_oid.as_str()) else {
+            continue;
+        };
+        if let Some(summary) = summary_by_key.get(&(notes_included, blob_oid.as_str(), id)) {
+            out.entry(commit.to_owned())
+                .or_default()
+                .insert(id, summary.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn read_choice_tasks_at_bounded(
+    repository: &Path,
+    project: &ProjectId,
+    commit: &str,
+    ids: &BTreeSet<WorkId>,
+    bound: Duration,
+) -> Result<BTreeMap<WorkId, TaskDocument>> {
+    let reader = Reader::bounded(repository, project, bound)?;
     let tree = reader.commit_tree(commit, "completion evidence")?;
     let (basis, _, _) = reader.metadata_with_size(&tree, project)?;
     let profile = task_sync::ProjectDocument {
@@ -1448,6 +1853,8 @@ mod selection_limit_tests {
         );
         let malformed_conflict = GitTaskConflict {
             task: WorkId::new(),
+            reason: None,
+            field: None,
             base: None,
             local: Some(malformed),
             incoming: Some("{\"title\":\"Local edit\"}".into()),
@@ -1464,6 +1871,8 @@ mod selection_limit_tests {
 
         let nested_held_conflict = GitTaskConflict {
             task: WorkId::new(),
+            reason: None,
+            field: None,
             base: Some("{\"title\":\"Outer base\"}".into()),
             local: Some(format!(
                 "{{\"title\":\"Outer local\",\"decisions\":[{{\"body\":\"{sentinel}\"}}]}}"
@@ -1471,6 +1880,8 @@ mod selection_limit_tests {
             incoming: Some("{\"title\":\"Outer incoming\"}".into()),
             held: Some(Box::new(GitTaskConflict {
                 task: WorkId::new(),
+                reason: None,
+                field: None,
                 base: Some("{\"title\":\"Held base title\"}".into()),
                 local: Some("{\"title\":\"Held local title\"}".into()),
                 incoming: Some("{\"title\":\"Held incoming title\"}".into()),
@@ -1499,6 +1910,8 @@ mod selection_limit_tests {
         // Legacy non-decision conflicts ALSO emit metadata only inline with zero content.
         let legacy_conflict = GitTaskConflict {
             task: WorkId::new(),
+            reason: None,
+            field: None,
             base: Some("{\"title\":\"Base legacy\"}".into()),
             local: Some("{\"title\":\"Local legacy edit\"}".into()),
             incoming: Some("{\"title\":\"Peer legacy edit\"}".into()),

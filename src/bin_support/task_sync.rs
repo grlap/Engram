@@ -809,12 +809,14 @@ async fn run_sync_command(
         Err(error) => {
             let conflict = error.downcast_ref::<FolderGitConflict>();
             let merge_refusal = if comparisons.is_none() {
-                conflict.and_then(FolderGitConflict::completion_refusal)
+                conflict
+                    .filter(|c| !c.has_other_conflicts())
+                    .and_then(FolderGitConflict::completion_refusal)
             } else {
                 None
             };
             let refusal =
-                merge_refusal.or_else(|| error.downcast_ref::<CompletionImportRefusal>().copied());
+                merge_refusal.or_else(|| error.downcast_ref::<CompletionImportRefusal>().cloned());
             if let Some(status) = error.downcast_ref::<engram::work_service::PublicationStatus>() {
                 if args.json {
                     let mut receipt = serde_json::to_value(status)?;
@@ -827,7 +829,7 @@ async fn run_sync_command(
                 }
             }
             if let Some(refusal) = refusal {
-                write_completion_refusal(&error, conflict, refusal, &args)?;
+                write_completion_refusal(&error, conflict, &refusal, &args)?;
                 return Ok(ExitCode::FAILURE);
             }
             let Some(conflict) = conflict else {
@@ -891,7 +893,7 @@ async fn run_sync_command(
 fn write_completion_refusal(
     error: &anyhow::Error,
     conflict: Option<&FolderGitConflict>,
-    refusal: CompletionImportRefusal,
+    refusal: &CompletionImportRefusal,
     args: &SyncOptions,
 ) -> io::Result<()> {
     let mut output = io::stderr().lock();
@@ -903,8 +905,8 @@ fn write_completion_refusal(
     }
     write!(
         output,
-        "error: sync refused task={} stage={} code=unsupported_fields field=completion candidate_application=rolled_back candidate_publication=not_attempted",
-        refusal.task.0, refusal.stage
+        "error: sync refused {} candidate_application=rolled_back candidate_publication=not_attempted",
+        refusal.format_task_fields(),
     )?;
     if refusal.other_unapplied_tasks != 0 {
         write!(
@@ -927,10 +929,7 @@ fn write_completion_refusal(
             " conflict_id={id} next=--resolve-conflict cancel=--abort-conflict"
         )?;
     }
-    writeln!(
-        output,
-        ": the importer cannot apply the incoming change to completion metadata"
-    )?;
+    writeln!(output, ": {}", refusal.kind.summary())?;
     if let Some(advice) = CompletionImportRefusal::git_upgrade_hint(error) {
         writeln!(output, "{advice}")?;
         if args.comparison_dir.is_some() {
@@ -938,12 +937,25 @@ fn write_completion_refusal(
         }
     }
     if conflict_id.is_some() {
+        let multiple =
+            !refusal.additional_tasks.is_empty() || !refusal.other_blocking_tasks.is_empty();
+        let reported_noun = if multiple {
+            "reported tasks"
+        } else {
+            "reported task"
+        };
+        let isolated_noun = if multiple {
+            "isolated tasks"
+        } else {
+            "isolated task"
+        };
         if let Some(conflict) = conflict
-            && matches!(refusal.stage, CompletionImportStage::FastForward)
+            && (matches!(refusal.stage, CompletionImportStage::FastForward)
+                || refusal.kind.is_acceptance())
         {
             writeln!(
                 output,
-                "Edit the reported task under {} and resume with `{}`.",
+                "Edit the {reported_noun} under {} and resume with `{}`.",
                 engram::terminal_error_command(
                     &conflict
                         .conflict_worktree()
@@ -956,7 +968,7 @@ fn write_completion_refusal(
         }
         writeln!(
             output,
-            "Correct the isolated task and resume with --resolve-conflict, the conflict ID, and the original options. To cancel, use --abort-conflict with the conflict ID and original branch. Use --keep-files to preserve your edits or --discard-edits to discard them. To retry the comparison, use the original options and a fresh --comparison-dir."
+            "Correct the {isolated_noun} and resume with --resolve-conflict, the conflict ID, and the original options. To cancel, use --abort-conflict with the conflict ID and original branch. Use --keep-files to preserve your edits or --discard-edits to discard them. To retry the comparison, use the original options and a fresh --comparison-dir."
         )?;
     }
     Ok(())

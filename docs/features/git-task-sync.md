@@ -2153,16 +2153,29 @@ commit, including a locally created merge commit, not an arbitrary fetched tip.
 By default, ordinary sync reports isolated comparisons on stderr as
 `git_task_conflicts=` followed by a metadata-only JSON array: every
 conflicting task row—including legacy tasks and nested `held` comparisons—carries
-only `task` and `operands_omitted: "metadata_only"` so ordinary sync output
-never expands task, note, or decision prose. When the importer refuses a
-completion change, its short diagnostic identifies the refused task UUID,
-the admission stage, and `code=unsupported_fields field=completion`.
-For an initial merge, the short diagnostic replaces the
-`git_task_conflicts=` array. An explicit `--comparison-dir` selects the
+only `task`, `operands_omitted: "metadata_only"`, and optional static `reason`
+and `field` metadata so ordinary sync output never expands task, note, or
+decision prose. When the importer refuses a completed-task change, its short
+diagnostic identifies the refused task UUID, the admission stage, and the typed
+code and field (`code=unsupported_fields field=completion`,
+`code=completed_acceptance_conflict` with `field=acceptance`,
+`field=acceptance_bindings`, or `field=acceptance,acceptance_bindings`, or
+combined codes/fields when both apply), plus optional `additional_tasks=` (for
+additional reported completed-task conflicts) and `other_blockers=` metadata
+tokens when other non-typed blockers also failed.
+Resolving a completed-task acceptance conflict records an
+`Engram-Acceptance-Choices-v1` trailer on the merge commit covering the settled
+whole `(acceptance, acceptance_bindings)` pair so subsequent sync applies and
+carries it forward without another prompt.
+For an initial merge without coexisting Git text conflicts, holds, or other
+validation blockers, the short diagnostic replaces the `git_task_conflicts=`
+array. An explicit `--comparison-dir` selects the
 comparison files and the conditional recovery commands. Stderr still names
-the refused task UUID. When a clean merge or ordinary fast-forward opens
-a completion conflict, the private comparison includes that task's
-original versions even when only the incoming side changed it. The short
+the refused task UUID. When a clean merge or ordinary fast-forward opens a completion or
+completed-task acceptance conflict, the private comparison includes the
+reported tasks' original versions even when only one side changed them
+(secondary completion-only refusals stay unselected, though they may still
+appear as general validation context when both sides edited the task). The short
 diagnostic reports earlier committed imports separately from
 the rejected candidate. Respect active holds and keep required strict publication
 in strict sync when following the reported continuation.
@@ -2190,8 +2203,9 @@ correct the file and use the new command in the diagnostic. If supplying the
 directory explicitly, use a fresh one.
 In private `COMPARISONS/git_task_conflicts.json`, each row names the task UUID
 and carries the isolated index operands as `base`, `local` and `incoming` (an
-absent stage is JSON null). Inline `git_task_conflicts=` rows carry the task
-UUID and `operands_omitted: "metadata_only"` only; inspect `--comparison-dir`
+absent stage is JSON null). Inline `git_task_conflicts=` rows carry only the task
+UUID, `operands_omitted: "metadata_only"`, and optional static `reason`/`field`
+metadata; inspect `--comparison-dir`
 (or the isolated unmerged index stages, or the retained parent commits and
 comparison base after a post-merge validation failure) for `base`, `local`,
 and `incoming` operands (`engram work show` displays the local view only).

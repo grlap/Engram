@@ -413,8 +413,12 @@ Proposed tasks accept shared planning when they have no engaged local
 execution. A live unexpired claim holds an incoming change as `active_run`.
 An initial dormant run does not hold it, nor does a released or expired claim;
 old execution and planning history remain unchanged. A resolved scalar planning
-edit to a completed task applies without reopening it, except for acceptance
-criteria and bindings tied to its completion; other terminal states
+edit to a completed task applies without reopening it; changes to acceptance
+criteria or bindings on a completed task are refused until settled through
+conflict resolution, which records an `Engram-Acceptance-Choices-v1` merge
+trailer for the chosen whole `(acceptance, acceptance_bindings)` pair so
+ordinary or strict sync can apply and carry forward the settled pair without
+reopening the task or moving prior evidence. Other terminal states
 keep the `lifecycle` refusal.
 A completed task can also receive a correction to its shared completion
 summary when the completion actor and time still identify the same completion.

@@ -93,6 +93,9 @@ pub(super) struct Prospective<'a> {
     pub(super) preserve_planning: BTreeSet<WorkId>,
     /// Ordinary sync can retain a claim except for choices from mixed Git stages.
     pub(super) sync_title_exclusions: Option<&'a BTreeSet<WorkId>>,
+    /// Tasks whose completed-task acceptance or binding change is backed by a
+    /// verified conflict resolution choice.
+    pub(super) acceptance_choices: BTreeSet<WorkId>,
 }
 
 impl<'a> Prospective<'a> {
@@ -142,6 +145,7 @@ impl<'a> Prospective<'a> {
             },
             preserve_planning: BTreeSet::new(),
             sync_title_exclusions: None,
+            acceptance_choices: BTreeSet::new(),
         }
     }
 
@@ -397,6 +401,9 @@ pub(super) fn apply_on(
     allow_partial: bool,
 ) -> Result<Application, StoreError> {
     let mut conflicts = BTreeMap::new();
+    let mut completed_conflicts = BTreeMap::new();
+    let mut other_blockers: BTreeMap<uuid::Uuid, Vec<super::TaskSyncBlockerDetail>> =
+        BTreeMap::new();
     let mut batch = Vec::new();
     let mut reads = HeldReads::new(now);
     let mut direct_run_holds = BTreeMap::new();
@@ -500,6 +507,24 @@ pub(super) fn apply_on(
                 .find(|reason| detail.contains(reason))
                 .unwrap_or("shared_identity")
             };
+            other_blockers
+                .entry(task.id.0)
+                .or_default()
+                .push(super::TaskSyncBlockerDetail {
+                    reason: reason.into(),
+                    field: None,
+                });
+            if let TaskDelta::Changed(change) = &task.delta {
+                record_change_completed_and_other_blockers(
+                    transaction,
+                    prospective,
+                    &mut reads,
+                    task.id,
+                    change,
+                    &mut completed_conflicts,
+                    &mut other_blockers,
+                )?;
+            }
             conflicts.insert(
                 task.id.0,
                 Conflict {
@@ -513,15 +538,46 @@ pub(super) fn apply_on(
         let conflict = match &task.delta {
             TaskDelta::Deleted => removal_eligibility(transaction, &mut reads, task.id)?,
             TaskDelta::Changed(change) if !change.is_applicable() => {
+                record_change_completed_and_other_blockers(
+                    transaction,
+                    prospective,
+                    &mut reads,
+                    task.id,
+                    change,
+                    &mut completed_conflicts,
+                    &mut other_blockers,
+                )?;
                 Some(unsupported_fields(task.id, change))
             }
-            TaskDelta::Changed(change) if !change.relations.is_empty() => relations::admit_owner(
-                transaction,
-                prospective,
-                &mut reads,
-                task.id,
-                &change.relations,
-            )?,
+            TaskDelta::Changed(change) if !change.relations.is_empty() => {
+                let rel_conflict = relations::admit_owner(
+                    transaction,
+                    prospective,
+                    &mut reads,
+                    task.id,
+                    &change.relations,
+                )?;
+                if let Some(ref rel) = rel_conflict {
+                    other_blockers.entry(task.id.0).or_default().push(
+                        super::TaskSyncBlockerDetail {
+                            reason: rel.reason.into(),
+                            field: Some("relations".into()),
+                        },
+                    );
+                }
+                if let Some(acc_kind) = completed_acceptance_conflict_for(prospective, task.id) {
+                    completed_conflicts.insert(task.id.0, acc_kind);
+                    rel_conflict.or_else(|| {
+                        Some(Conflict {
+                            id: task.id,
+                            reason: acc_kind.code(),
+                            detail: acc_kind.field_label().into(),
+                        })
+                    })
+                } else {
+                    rel_conflict
+                }
+            }
             TaskDelta::Changed(change)
                 if change.scalar.is_some()
                     || change.reported_completion
@@ -532,14 +588,38 @@ pub(super) fn apply_on(
                     && !change.reported_completion
                     && !change.reported_disposal
                 {
-                    if change.scalar.as_ref().is_some_and(|scalar| {
-                        scalar.acceptance.is_some() || scalar.acceptance_bindings.is_some()
-                    }) {
-                        Some(Conflict {
-                            id: task.id,
-                            reason: "unsupported_fields",
-                            detail: "acceptance and acceptance bindings of a completed task".into(),
+                    let acceptance_changed = change
+                        .scalar
+                        .as_ref()
+                        .is_some_and(|scalar| scalar.acceptance.is_some());
+                    let bindings_changed = prospective
+                        .current
+                        .get(&task.id)
+                        .zip(prospective.resolved.get(&task.id))
+                        .is_some_and(|(cur, res)| {
+                            cur.acceptance_bindings != res.acceptance_bindings
                         })
+                        || (!acceptance_changed
+                            && change
+                                .scalar
+                                .as_ref()
+                                .is_some_and(|scalar| scalar.acceptance_bindings.is_some()));
+                    if let Some(kind) =
+                        super::CompletedTaskConflictKind::from_completed_acceptance_diff(
+                            acceptance_changed,
+                            bindings_changed,
+                        )
+                    {
+                        if prospective.acceptance_choices.contains(&task.id) {
+                            reconciliation_conflict(transaction, task.id)?
+                        } else {
+                            completed_conflicts.insert(task.id.0, kind);
+                            Some(Conflict {
+                                id: task.id,
+                                reason: kind.code(),
+                                detail: kind.field_label().into(),
+                            })
+                        }
                     } else {
                         reconciliation_conflict(transaction, task.id)?
                     }
@@ -1045,6 +1125,11 @@ pub(super) fn apply_on(
                 },
                 reason: conflict.map(|conflict| conflict.reason.to_owned()),
                 detail: conflict.map(|conflict| conflict.detail.clone()),
+                completed_conflict: conflict
+                    .and_then(|_| completed_conflicts.get(&task.id.0).copied()),
+                other_blockers: conflict
+                    .and_then(|_| other_blockers.get(&task.id.0).cloned())
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -1087,6 +1172,7 @@ pub(super) fn apply_on(
             transaction,
             id,
             change,
+            prospective.acceptance_choices.contains(&id),
             actor,
             now,
         )?;
@@ -1301,6 +1387,87 @@ fn removal_ancestor_binding(
         }));
     }
     Ok(None)
+}
+
+fn record_change_completed_and_other_blockers(
+    transaction: &rusqlite::Transaction<'_>,
+    prospective: &Prospective<'_>,
+    reads: &mut HeldReads,
+    id: WorkId,
+    change: &TaskChange,
+    completed_conflicts: &mut BTreeMap<uuid::Uuid, super::CompletedTaskConflictKind>,
+    other_blockers: &mut BTreeMap<uuid::Uuid, Vec<super::TaskSyncBlockerDetail>>,
+) -> Result<(), StoreError> {
+    let is_competing_completion = change.unsupported.contains(&TaskField::Completion)
+        && prospective
+            .current
+            .get(&id)
+            .zip(prospective.resolved.get(&id))
+            .is_some_and(|(cur, res)| {
+                cur.lifecycle == WorkLifecycle::Completed
+                    && res.lifecycle == WorkLifecycle::Completed
+                    && cur.completion.is_some()
+                    && res.completion.is_some()
+            });
+    let mut kind = is_competing_completion.then_some(super::CompletedTaskConflictKind::Completion);
+    if let Some(acc_kind) = completed_acceptance_conflict_for(prospective, id) {
+        kind = Some(match kind {
+            Some(_) => acc_kind.with_completion(),
+            None => acc_kind,
+        });
+    }
+    if let Some(kind) = kind {
+        completed_conflicts.insert(id.0, kind);
+    }
+    let non_completion_fields: Vec<&str> = change
+        .unsupported
+        .iter()
+        .copied()
+        .filter(|&f| !is_competing_completion || f != TaskField::Completion)
+        .map(TaskField::as_str)
+        .collect();
+    if !non_completion_fields.is_empty() {
+        other_blockers
+            .entry(id.0)
+            .or_default()
+            .push(super::TaskSyncBlockerDetail {
+                reason: "unsupported_fields".into(),
+                field: Some(non_completion_fields.join(",")),
+            });
+    }
+    if !change.relations.is_empty()
+        && let Some(rel_conflict) =
+            relations::admit_owner(transaction, prospective, reads, id, &change.relations)?
+    {
+        other_blockers
+            .entry(id.0)
+            .or_default()
+            .push(super::TaskSyncBlockerDetail {
+                reason: rel_conflict.reason.into(),
+                field: Some("relations".into()),
+            });
+    }
+    Ok(())
+}
+
+fn completed_acceptance_conflict_for(
+    prospective: &Prospective<'_>,
+    id: WorkId,
+) -> Option<super::CompletedTaskConflictKind> {
+    if prospective.acceptance_choices.contains(&id) {
+        return None;
+    }
+    let (cur, res) = prospective
+        .current
+        .get(&id)
+        .zip(prospective.resolved.get(&id))?;
+    if cur.lifecycle != WorkLifecycle::Completed || res.lifecycle != WorkLifecycle::Completed {
+        return None;
+    }
+    super::CompletedTaskConflictKind::from_completed_acceptance_diff(
+        cur.acceptance != res.acceptance,
+        cur.acceptance_bindings != res.acceptance_bindings,
+    )
 }
 
 fn unsupported_fields(id: WorkId, change: &TaskChange) -> Conflict {

@@ -10,11 +10,13 @@ use std::{
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
-// A resolution commit can name every task in the folder. Allow a space
-// and one hyphenated UUID per task in addition to the usual header and
-// message budget. Snapshot admission and choice verification both use
-// cat-file commit. Leave other queries and stderr at their existing limits.
-const MAX_COMMIT_BYTES: u64 = MAX_BYTES + 37 * super::super::directory::MAX_TASKS as u64;
+// A resolution commit can name every task in the folder in completion (content
+// and/or refusal, which are disjoint) and acceptance choice trailers. Allow a
+// space and one hyphenated UUID per task for each trailer plus header headroom
+// in addition to the usual header and message budget.
+// Snapshot admission and choice verification both use cat-file commit. Leave
+// other queries and stderr at their existing limits.
+const MAX_COMMIT_BYTES: u64 = MAX_BYTES + 512 + 2 * 37 * super::super::directory::MAX_TASKS as u64;
 
 /// The output limit of a listing that names folder paths: two records for
 /// each of the 100,000 tasks a folder may hold, such as a diff's old and new
@@ -172,6 +174,191 @@ pub(crate) fn run_listing_observed(
         bound,
         StderrPolicy::ErrorOnly,
         output_limit,
+    )
+}
+
+/// A full-history path listing (`GIT_SHALLOW_FILE=/dev/null`) fed via `--stdin`
+/// under an absolute shared deadline so shallow boundaries cannot hide ancestry
+/// and missing parent objects fail closed.
+pub(crate) fn run_listing_full_history_until_with_input(
+    root: &Path,
+    args: &[&str],
+    input: &[u8],
+    deadline: Instant,
+    output_limit: u64,
+) -> Result<Vec<u8>> {
+    let command_name = query_name(args)?;
+    let mut command = super::command(root, args);
+    command.env("GIT_SHALLOW_FILE", "/dev/null");
+    command.env_remove("GIT_ATTR_SOURCE");
+    command.env("GIT_LITERAL_PATHSPECS", "1");
+    run_command_read_stdout_at(
+        command,
+        command_name,
+        false,
+        Some((input, MAX_LISTING_BYTES)),
+        QueryDeadline::Absolute(deadline),
+        StderrPolicy::ErrorOnly,
+        move |stdout| {
+            let mut bytes = Vec::new();
+            stdout.take(output_limit + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > output_limit {
+                return Err(Failure::OutputLimit.into());
+            }
+            let empty = bytes.is_empty();
+            Ok((bytes, empty))
+        },
+    )
+}
+
+/// Run a full-history local Git query (`GIT_SHALLOW_FILE=/dev/null`) under an
+/// absolute deadline so shallow boundaries cannot hide ancestry; missing parent
+/// objects fail closed.
+pub(crate) fn run_full_history_until(
+    root: &Path,
+    args: &[&str],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let command_name = query_name(args)?;
+    let mut command = super::command(root, args);
+    command.env("GIT_SHALLOW_FILE", "/dev/null");
+    command.env_remove("GIT_ATTR_SOURCE");
+    command.env("GIT_LITERAL_PATHSPECS", "1");
+    run_command_read_stdout_at(
+        command,
+        command_name,
+        false,
+        None,
+        QueryDeadline::Absolute(deadline),
+        StderrPolicy::ErrorOnly,
+        |stdout| {
+            let mut bytes = Vec::new();
+            stdout.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err(Failure::OutputLimit.into());
+            }
+            let empty = bytes.is_empty();
+            Ok((bytes, empty))
+        },
+    )
+}
+
+/// Stream NUL-delimited commit records from a full-history local Git query
+/// (`GIT_SHALLOW_FILE=/dev/null`) under an absolute deadline. Each record is
+/// bounded by `MAX_COMMIT_BYTES + 512` bytes, while unrelated records are
+/// discarded immediately without accumulating in memory.
+pub(crate) fn stream_full_history_records_until<T, F>(
+    root: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    deadline: Instant,
+    mut on_record: F,
+) -> Result<Vec<T>>
+where
+    T: Send + 'static,
+    F: FnMut(&[u8]) -> Result<Option<T>> + Send + 'static,
+{
+    let command_name = query_name(args)?;
+    let mut command = super::command(root, args);
+    command.env("GIT_SHALLOW_FILE", "/dev/null");
+    command.env_remove("GIT_ATTR_SOURCE");
+    command.env("GIT_LITERAL_PATHSPECS", "1");
+    let max_record = (MAX_COMMIT_BYTES + 512) as usize;
+    run_command_read_stdout_at(
+        command,
+        command_name,
+        false,
+        input.map(|bytes| (bytes, MAX_LISTING_BYTES)),
+        QueryDeadline::Absolute(deadline),
+        StderrPolicy::ErrorOnly,
+        move |stdout| {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut record = Vec::new();
+            let mut results = Vec::new();
+            let mut saw_any = false;
+            loop {
+                record.clear();
+                let n = (&mut reader)
+                    .take((max_record + 1) as u64)
+                    .read_until(0, &mut record)?;
+                if n == 0 {
+                    break;
+                }
+                saw_any = true;
+                let had_nul = record.last() == Some(&0);
+                if record.len() > max_record {
+                    return Err(Failure::OutputLimit.into());
+                }
+                if had_nul {
+                    record.pop();
+                }
+                if !record.is_empty()
+                    && let Some(item) = on_record(&record)?
+                {
+                    results.push(item);
+                }
+            }
+            Ok((results, !saw_any))
+        },
+    )
+}
+
+/// Stream newline-delimited lines from a full-history local Git query
+/// (`GIT_SHALLOW_FILE=/dev/null`) fed via `--stdin` under an absolute deadline.
+/// Unmatched lines are discarded immediately so large sibling histories never
+/// accumulate in memory or hit `MAX_LISTING_BYTES`.
+pub(crate) fn stream_full_history_lines_until_with_input<T, F>(
+    root: &Path,
+    args: &[&str],
+    input: &[u8],
+    deadline: Instant,
+    mut on_line: F,
+) -> Result<Vec<T>>
+where
+    T: Send + 'static,
+    F: FnMut(&str) -> Result<Option<T>> + Send + 'static,
+{
+    let command_name = query_name(args)?;
+    let mut command = super::command(root, args);
+    command.env("GIT_SHALLOW_FILE", "/dev/null");
+    command.env_remove("GIT_ATTR_SOURCE");
+    command.env("GIT_LITERAL_PATHSPECS", "1");
+    const MAX_LINE_BYTES: usize = 4096;
+    run_command_read_stdout_at(
+        command,
+        command_name,
+        false,
+        Some((input, MAX_LISTING_BYTES)),
+        QueryDeadline::Absolute(deadline),
+        StderrPolicy::ErrorOnly,
+        move |stdout| {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = Vec::new();
+            let mut results = Vec::new();
+            let mut saw_any = false;
+            loop {
+                line.clear();
+                let n = (&mut reader)
+                    .take((MAX_LINE_BYTES + 1) as u64)
+                    .read_until(b'\n', &mut line)?;
+                if n == 0 {
+                    break;
+                }
+                saw_any = true;
+                if line.len() > MAX_LINE_BYTES {
+                    return Err(Failure::OutputLimit.into());
+                }
+                let text = std::str::from_utf8(&line)?.trim_end_matches(['\r', '\n']);
+                if !text.is_empty()
+                    && let Some(item) = on_line(text)?
+                {
+                    results.push(item);
+                }
+            }
+            Ok((results, !saw_any))
+        },
     )
 }
 
