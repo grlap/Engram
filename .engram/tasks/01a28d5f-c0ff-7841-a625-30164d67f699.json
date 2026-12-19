@@ -1,0 +1,30 @@
+{
+  "id": "01a28d5f-c0ff-7841-a625-30164d67f699",
+  "external_ref": null,
+  "title": "Add the engineering motto and review guidance to both Engram agent instructions",
+  "outcome": "Greg requested immediate implementation by the Architect. Give all Engram reviewers a shared standard for distinguishing demonstrated failures from optional improvements and spotting unnecessary complexity.",
+  "acceptance": [
+    "AGENTS.md and CLAUDE.md remain identical with the agreed motto and role guidance beneath the root heading.",
+    "The common review instructions ask for a concrete example or code path, impact and the violated requirement or invariant, respect existing guarantees, actively look for simpler alternatives and keep hypothetical enhancements informational. Preserve severity, review and landing authority."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 0,
+  "labels": [
+    "cross-project",
+    "docs",
+    "greg-directed",
+    "review"
+  ],
+  "assigned_to": "session-28854",
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

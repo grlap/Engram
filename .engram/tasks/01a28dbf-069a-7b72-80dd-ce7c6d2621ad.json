@@ -1,0 +1,27 @@
+{
+  "id": "01a28dbf-069a-7b72-80dd-ce7c6d2621ad",
+  "external_ref": null,
+  "title": "Use deterministic signed-history fixture for --no-show-signature regression test in task_sync_completion.rs",
+  "outcome": "Exercise signed-history output in the `--no-show-signature` regression test for `verified_acceptance_targets` in `src/work_service/task_sync_completion.rs`.",
+  "acceptance": [
+    "The `log.showSignature=true` regression case in `src/work_service/task_sync_completion.rs` exercises signed-history output (or removes the misleading claim) so removing `--no-show-signature` from either `git log` walk in `verified_acceptance_targets` fails the test."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review-followup",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

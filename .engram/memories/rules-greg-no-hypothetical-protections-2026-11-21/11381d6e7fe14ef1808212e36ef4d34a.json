@@ -1,0 +1,20 @@
+{
+  "provenance": {
+    "format": "engram-project-memories-v1",
+    "project_id": "github.com/grlap/Engram",
+    "key": "rules-greg-no-hypothetical-protections-2026-11-21",
+    "revision_id": "11381d6e7fe14ef1808212e36ef4d34a",
+    "previous": "678f57f1611241aa9b6943afb482a790",
+    "body_sha256": "8ca76a52bb3d3349cd13f7e90c63122bc425c6eeb96f8d2ea6a6089088c1adfd",
+    "retiring_target": null,
+    "source_clear": false,
+    "source": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent",
+      "actor_context": "agent=codex;model=gpt-6.3-astra;reasoning=high",
+      "reason": "record attributed project memory",
+      "remembered_at": "2026-12-19T07:02:10.427093Z"
+    }
+  },
+  "body": "Trust existing systems. Solve observed problems. — Engram motto for every role.\n\nArchitects, coders and reviewers should rely on guarantees the existing tools already provide. Let SQLite handle transactions and WAL recovery, Git handle history and automatic merges, and the agent settle semantic conflicts through resolve. Use source_id for build and test input identity.\n\nBefore adding a check, a fallback or a review requirement, ask three questions. What concrete failure can we demonstrate? Why is the existing mechanism insufficient? Could we fix it by removing code? A hypothetical risk alone does not justify more machinery.\n\nSolve a concrete problem with the simplest existing mechanism. Before adding a safeguard, identify the failure, its impact and the cost of the safeguard. A defect demonstrable in code counts. When refusing an operation, explain which check failed, what it observed and how to correct the problem if possible. Judge the result against the agreed criteria and actual defects within scope.\n\nGreg's original direction, relayed by Asistant, is on w-f3eefcfe6a2c / db30433c65ba49dc8bdaabffa3ea15ff."
+}
