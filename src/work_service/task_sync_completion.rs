@@ -116,6 +116,58 @@ fn same_identity(a: &SharedCompletion, b: &SharedCompletion) -> bool {
     a.actor == b.actor && a.completed_at == b.completed_at
 }
 
+#[derive(Clone, Copy)]
+struct AcceptanceState<'a> {
+    lifecycle: WorkLifecycle,
+    acceptance: &'a [String],
+    acceptance_bindings: &'a [crate::domain::AcceptanceBinding],
+}
+
+impl<'a> AcceptanceState<'a> {
+    fn from_doc(doc: &'a TaskDocument) -> Self {
+        Self {
+            lifecycle: doc.lifecycle,
+            acceptance: &doc.acceptance,
+            acceptance_bindings: &doc.acceptance_bindings,
+        }
+    }
+
+    fn from_summary(summary: &'a git::ChoiceAcceptanceSummary) -> Self {
+        Self {
+            lifecycle: summary.lifecycle,
+            acceptance: &summary.acceptance,
+            acceptance_bindings: &summary.acceptance_bindings,
+        }
+    }
+
+    fn is_completed(self) -> bool {
+        self.lifecycle == WorkLifecycle::Completed
+    }
+
+    fn conflict_kind(self, other: Self) -> Option<CompletedTaskConflictKind> {
+        CompletedTaskConflictKind::from_completed_acceptance_diff(
+            self.acceptance != other.acceptance,
+            self.acceptance_bindings != other.acceptance_bindings,
+        )
+    }
+
+    fn differs(self, other: Self) -> bool {
+        self.acceptance != other.acceptance || self.acceptance_bindings != other.acceptance_bindings
+    }
+
+    fn same_completed(self, other: Self) -> bool {
+        self.is_completed() && other.is_completed() && !self.differs(other)
+    }
+
+    fn either_completed_differs(self, other: Self) -> bool {
+        (self.is_completed() || other.is_completed()) && self.differs(other)
+    }
+
+    fn both_completed_differs(self, other: Self) -> bool {
+        self.is_completed() && other.is_completed() && self.differs(other)
+    }
+}
+
 fn read(
     repo: &Path,
     project: &ProjectId,
@@ -377,14 +429,22 @@ fn classify_clean_merged_completed_docs(
     incoming_docs: &BTreeMap<WorkId, Option<TaskDocument>>,
     merged_docs: &BTreeMap<WorkId, TaskDocument>,
 ) -> Result<BTreeMap<WorkId, CompletedTaskConflictKind>> {
+    struct Candidate {
+        id: WorkId,
+        comp_changed: bool,
+        in_kind: Option<CompletedTaskConflictKind>,
+        out_kind: Option<CompletedTaskConflictKind>,
+    }
+
     let mut detected = BTreeMap::new();
     if merged_docs.is_empty() {
         return Ok(detected);
     }
-    let mut from_incoming: BTreeMap<WorkId, (&TaskDocument, &TaskDocument)> = BTreeMap::new();
-    let mut from_local: BTreeMap<WorkId, (&TaskDocument, &TaskDocument)> = BTreeMap::new();
+    let mut candidates = Vec::new();
     let mut comp_from_incoming: BTreeMap<WorkId, (&SharedCompletion, &SharedCompletion)> =
         BTreeMap::new();
+    let mut verifiable_in: BTreeMap<WorkId, &TaskDocument> = BTreeMap::new();
+    let mut verifiable_out: BTreeMap<WorkId, &TaskDocument> = BTreeMap::new();
     for (&id, merged) in merged_docs {
         let (Some(a), Some(b)) = (
             local_docs.get(&id).and_then(Option::as_ref),
@@ -399,17 +459,22 @@ fn classify_clean_merged_completed_docs(
         ) else {
             continue;
         };
-        if same_identity(ac, bc) {
-            if a.acceptance != merged.acceptance
-                || a.acceptance_bindings != merged.acceptance_bindings
-            {
-                from_incoming.insert(id, (a, merged));
+        let a_state = AcceptanceState::from_doc(a);
+        let b_state = AcceptanceState::from_doc(b);
+        let m_state = AcceptanceState::from_doc(merged);
+        let in_kind = a_state.conflict_kind(m_state);
+        if in_kind.is_some() && b_state.same_completed(m_state) {
+            verifiable_in.insert(id, merged);
+        }
+        let (comp_changed, out_kind) = if same_identity(ac, bc) {
+            let out_kind = b_state
+                .differs(m_state)
+                .then(|| a_state.conflict_kind(b_state))
+                .flatten();
+            if out_kind.is_some() && a_state.same_completed(m_state) {
+                verifiable_out.insert(id, merged);
             }
-            if b.acceptance != merged.acceptance
-                || b.acceptance_bindings != merged.acceptance_bindings
-            {
-                from_local.insert(id, (b, merged));
-            }
+            (false, out_kind)
         } else {
             // Differing completion identities across parents: classify strictly
             // against the actual local admission delta (`local -> merged`) so
@@ -417,15 +482,23 @@ fn classify_clean_merged_completed_docs(
             // local's completion and acceptance) is never misattributed while
             // an unsupported incoming replacement (`ac -> mc`) and any
             // accompanying acceptance edit are both classified.
-            if !same_identity(ac, mc) {
+            let comp_changed = !same_identity(ac, mc);
+            if comp_changed {
                 comp_from_incoming.insert(id, (ac, mc));
             }
-            if a.acceptance != merged.acceptance
-                || a.acceptance_bindings != merged.acceptance_bindings
-            {
-                from_incoming.insert(id, (a, merged));
-            }
+            (comp_changed, None)
+        };
+        if comp_changed || in_kind.is_some() || out_kind.is_some() {
+            candidates.push(Candidate {
+                id,
+                comp_changed,
+                in_kind,
+                out_kind,
+            });
         }
+    }
+    if candidates.is_empty() {
+        return Ok(detected);
     }
     let verified_comp = if comp_from_incoming.is_empty() {
         BTreeMap::new()
@@ -436,68 +509,33 @@ fn classify_clean_merged_completed_docs(
             sync_ref,
             local_commit,
             incoming_commit,
-            comp_from_incoming.clone(),
+            comp_from_incoming,
         )?
     };
-    let verifiable_in: BTreeMap<WorkId, (&TaskDocument, &TaskDocument)> = from_incoming
-        .iter()
-        .filter(|&(id, &(_, merged))| {
-            incoming_docs
-                .get(id)
-                .and_then(Option::as_ref)
-                .is_some_and(|b| same_completed_acceptance(b, merged))
-        })
-        .map(|(&id, &pair)| (id, pair))
-        .collect();
-    let verifiable_out: BTreeMap<WorkId, (&TaskDocument, &TaskDocument)> = from_local
-        .iter()
-        .filter(|&(id, &(_, merged))| {
-            local_docs
-                .get(id)
-                .and_then(Option::as_ref)
-                .is_some_and(|a| same_completed_acceptance(a, merged))
-        })
-        .map(|(&id, &pair)| (id, pair))
-        .collect();
-    let verified_in =
-        verified_acceptance_pairs(repo, project, local_commit, incoming_commit, &verifiable_in)?;
-    let verified_out = verified_acceptance_pairs(
+    let verified_in = verified_acceptance_targets(
         repo,
         project,
+        Some(local_commit),
         incoming_commit,
+        &verifiable_in,
+    )?;
+    let verified_out = verified_acceptance_targets(
+        repo,
+        project,
+        Some(incoming_commit),
         local_commit,
         &verifiable_out,
     )?;
-    for (&id, merged) in merged_docs {
-        let unverified_comp =
-            comp_from_incoming.contains_key(&id) && !verified_comp.contains_key(&id);
-        let unverified_in = from_incoming.contains_key(&id) && !verified_in.contains(&id);
-        let unverified_out = from_local.contains_key(&id) && !verified_out.contains(&id);
-        if !unverified_comp && !unverified_in && !unverified_out {
-            continue;
-        }
-        let (Some(a), Some(b)) = (
-            local_docs.get(&id).and_then(Option::as_ref),
-            incoming_docs.get(&id).and_then(Option::as_ref),
-        ) else {
-            continue;
-        };
-        let acc_kind = if unverified_in || unverified_out {
-            let (acc_diff, bind_diff) = if unverified_in {
-                (
-                    a.acceptance != merged.acceptance,
-                    a.acceptance_bindings != merged.acceptance_bindings,
-                )
-            } else {
-                (
-                    a.acceptance != b.acceptance,
-                    a.acceptance_bindings != b.acceptance_bindings,
-                )
-            };
-            CompletedTaskConflictKind::from_completed_acceptance_diff(acc_diff, bind_diff)
-        } else {
-            None
-        };
+    for candidate in candidates {
+        let unverified_comp = candidate.comp_changed && !verified_comp.contains_key(&candidate.id);
+        let acc_kind = candidate
+            .in_kind
+            .filter(|_| !verified_in.contains(&candidate.id))
+            .or_else(|| {
+                candidate
+                    .out_kind
+                    .filter(|_| !verified_out.contains(&candidate.id))
+            });
         let combined = match (unverified_comp, acc_kind) {
             (true, Some(acc)) => Some(acc.with_completion()),
             (true, None) => Some(CompletedTaskConflictKind::Completion),
@@ -505,33 +543,29 @@ fn classify_clean_merged_completed_docs(
             (false, None) => None,
         };
         if let Some(kind) = combined {
-            detected.insert(id, kind);
+            detected.insert(candidate.id, kind);
         }
     }
     Ok(detected)
 }
 
 fn is_same_completion_acceptance_diff(a: &TaskDocument, b: &TaskDocument) -> bool {
-    a.lifecycle == WorkLifecycle::Completed
-        && b.lifecycle == WorkLifecycle::Completed
+    AcceptanceState::from_doc(a).both_completed_differs(AcceptanceState::from_doc(b))
         && a.completion
             .as_ref()
             .zip(b.completion.as_ref())
             .is_some_and(|(ac, bc)| same_identity(ac, bc))
-        && (a.acceptance != b.acceptance || a.acceptance_bindings != b.acceptance_bindings)
 }
 
 fn is_completed_task_candidate_diff(a: &TaskDocument, b: &TaskDocument) -> bool {
-    a.lifecycle == WorkLifecycle::Completed
-        && b.lifecycle == WorkLifecycle::Completed
-        && a.completion.is_some()
-        && b.completion.is_some()
-        && (a.acceptance != b.acceptance
-            || a.acceptance_bindings != b.acceptance_bindings
-            || a.completion
-                .as_ref()
-                .zip(b.completion.as_ref())
-                .is_some_and(|(ac, bc)| !same_identity(ac, bc)))
+    let a_state = AcceptanceState::from_doc(a);
+    let b_state = AcceptanceState::from_doc(b);
+    a_state.is_completed()
+        && b_state.is_completed()
+        && a.completion
+            .as_ref()
+            .zip(b.completion.as_ref())
+            .is_some_and(|(ac, bc)| a_state.differs(b_state) || !same_identity(ac, bc))
 }
 
 /// Detect cleanly-merged completed-task completion or acceptance changes that
@@ -806,7 +840,9 @@ pub(super) async fn message(
         ) else {
             continue;
         };
-        if !acceptance_choice_eligible(left_doc, right_doc) {
+        if !AcceptanceState::from_doc(left_doc)
+            .either_completed_differs(AcceptanceState::from_doc(right_doc))
+        {
             continue;
         }
         let refusal = |reason| InvalidChoice::retry(state, id, reason);
@@ -947,19 +983,24 @@ pub(super) fn peer_refusal(
         }
     }
     if check_acceptance {
-        let acc_changed = completed_after
+        let acc_targets = completed_after
             .iter()
             .copied()
             .filter_map(|id| {
                 let old = before.get(&id)?.as_ref()?;
                 let new = after.get(&id)?.as_ref()?;
-                is_same_completion_acceptance_diff(old, new).then_some((id, (old, new)))
+                is_same_completion_acceptance_diff(old, new).then_some((id, new))
             })
             .collect::<BTreeMap<_, _>>();
-        if !acc_changed.is_empty() {
-            let accepted =
-                verified_acceptance_pairs(repo, &state.project_id, base, candidate, &acc_changed)?;
-            if let Some(&id) = acc_changed.keys().find(|id| !accepted.contains(id)) {
+        if !acc_targets.is_empty() {
+            let accepted = verified_acceptance_targets(
+                repo,
+                &state.project_id,
+                Some(base),
+                candidate,
+                &acc_targets,
+            )?;
+            if let Some(&id) = acc_targets.keys().find(|id| !accepted.contains(id)) {
                 return Ok(Some(InvalidChoice::retry(
                     state,
                     id,
@@ -982,25 +1023,23 @@ pub(super) fn verified_acceptance(
     project: &ProjectId,
     delta: &git::VerifiedTaskDelta,
 ) -> Result<BTreeSet<WorkId>> {
-    let changed = delta
+    let targets = delta
         .changed
         .iter()
         .filter_map(|(&id, change)| {
             let old = change.before.as_ref()?;
             let new = change.after.as_ref()?;
-            (old.lifecycle == WorkLifecycle::Completed
-                && new.lifecycle == WorkLifecycle::Completed
-                && (old.acceptance != new.acceptance
-                    || old.acceptance_bindings != new.acceptance_bindings))
-                .then_some((id, (old, new)))
+            AcceptanceState::from_doc(old)
+                .both_completed_differs(AcceptanceState::from_doc(new))
+                .then_some((id, new))
         })
         .collect::<BTreeMap<_, _>>();
-    verified_acceptance_pairs(
+    verified_acceptance_targets(
         repo,
         project,
-        &delta.base_commit,
+        Some(&delta.base_commit),
         &delta.incoming_commit,
-        &changed,
+        &targets,
     )
 }
 
@@ -1014,36 +1053,6 @@ pub(super) fn verified_held_acceptance(
     targets: &BTreeMap<WorkId, &TaskDocument>,
 ) -> Result<BTreeSet<WorkId>> {
     verified_acceptance_targets(repo, project, None, incoming_commit, targets)
-}
-
-fn acceptance_choice_eligible(left_doc: &TaskDocument, right_doc: &TaskDocument) -> bool {
-    (left_doc.lifecycle == WorkLifecycle::Completed
-        || right_doc.lifecycle == WorkLifecycle::Completed)
-        && (left_doc.acceptance != right_doc.acceptance
-            || left_doc.acceptance_bindings != right_doc.acceptance_bindings)
-}
-
-fn acceptance_choice_eligible_summaries(
-    left: &git::ChoiceAcceptanceSummary,
-    right: &git::ChoiceAcceptanceSummary,
-) -> bool {
-    (left.lifecycle == WorkLifecycle::Completed || right.lifecycle == WorkLifecycle::Completed)
-        && (left.acceptance != right.acceptance
-            || left.acceptance_bindings != right.acceptance_bindings)
-}
-
-fn same_completed_acceptance(a: &TaskDocument, b: &TaskDocument) -> bool {
-    a.lifecycle == WorkLifecycle::Completed
-        && b.lifecycle == WorkLifecycle::Completed
-        && a.acceptance == b.acceptance
-        && a.acceptance_bindings == b.acceptance_bindings
-}
-
-fn same_completed_acceptance_summary(a: &git::ChoiceAcceptanceSummary, b: &TaskDocument) -> bool {
-    a.lifecycle == WorkLifecycle::Completed
-        && b.lifecycle == WorkLifecycle::Completed
-        && a.acceptance == b.acceptance
-        && a.acceptance_bindings == b.acceptance_bindings
 }
 
 fn parse_acceptance_marker_record<'a>(
@@ -1126,20 +1135,6 @@ fn marker_descendants_in_candidates(
     Ok(found.into_iter().collect())
 }
 
-fn verified_acceptance_pairs(
-    repo: &Path,
-    project: &ProjectId,
-    base: &str,
-    tip: &str,
-    changed: &BTreeMap<WorkId, (&TaskDocument, &TaskDocument)>,
-) -> Result<BTreeSet<WorkId>> {
-    let targets: BTreeMap<WorkId, &TaskDocument> = changed
-        .iter()
-        .map(|(&id, &(_, after))| (id, after))
-        .collect();
-    verified_acceptance_targets(repo, project, Some(base), tip, &targets)
-}
-
 fn verified_acceptance_targets(
     repo: &Path,
     project: &ProjectId,
@@ -1164,13 +1159,9 @@ fn verified_acceptance_targets(
     // otherwise filter by `--grep={ACCEPTANCE_MARKER}` and discard unrelated
     // records while streaming so each matching marker is emitted at most once
     // regardless of how many task IDs are requested (including > 128).
-    let target_ids: Vec<WorkId> = targets.keys().copied().collect();
     let mut wanted: BTreeSet<WorkId> = targets.keys().copied().collect();
-    let grep_args: Vec<String> = if base.is_none() && target_ids.len() <= 128 {
-        target_ids
-            .iter()
-            .map(|id| format!("--grep={}", id.0))
-            .collect()
+    let grep_args: Vec<String> = if base.is_none() && wanted.len() <= 128 {
+        wanted.iter().map(|id| format!("--grep={}", id.0)).collect()
     } else {
         vec![format!("--grep={ACCEPTANCE_MARKER}")]
     };
@@ -1224,9 +1215,10 @@ fn verified_acceptance_targets(
             .into_iter()
             .filter(|id| {
                 targets.get(id).is_some_and(|after| {
-                    result
-                        .get(id)
-                        .is_some_and(|chosen| same_completed_acceptance_summary(chosen, after))
+                    result.get(id).is_some_and(|chosen| {
+                        AcceptanceState::from_summary(chosen)
+                            .same_completed(AcceptanceState::from_doc(after))
+                    })
                 })
             })
             .collect();
@@ -1270,7 +1262,10 @@ fn verified_acceptance_targets(
                 wanted.contains(&id)
                     && lookup_doc(&left, id)
                         .zip(lookup_doc(&right, id))
-                        .is_some_and(|(l, r)| acceptance_choice_eligible_summaries(l, r))
+                        .is_some_and(|(l, r)| {
+                            AcceptanceState::from_summary(l)
+                                .either_completed_differs(AcceptanceState::from_summary(r))
+                        })
             })
             .collect();
         if matched.is_empty() {
@@ -1440,7 +1435,10 @@ fn verified_acceptance_targets(
             let doc = lookup_doc(c_oid, id)
                 .or_else(|| intervening_docs.get(c_oid).and_then(|docs| docs.get(&id)));
             let matches = targets.get(&id).is_some_and(|expected| {
-                doc.is_some_and(|d| same_completed_acceptance_summary(d, expected))
+                doc.is_some_and(|d| {
+                    AcceptanceState::from_summary(d)
+                        .same_completed(AcceptanceState::from_doc(expected))
+                })
             });
             if !matches {
                 mismatched_by_id.entry(id).or_default().insert(c_oid);
@@ -1851,9 +1849,9 @@ mod tests {
         let unmarked_b = commit_docs(repo, &project, &[&base], &[&doc_b], "unmarked B");
 
         // 1. Unmarked edit is refused immediately.
-        let mut changed = BTreeMap::from([(id, (&doc_a, &doc_b))]);
+        let mut targets = BTreeMap::from([(id, &doc_b)]);
         assert!(
-            verified_acceptance_pairs(repo, &project, &base, &unmarked_b, &changed)
+            verified_acceptance_targets(repo, &project, Some(&base), &unmarked_b, &targets)
                 .unwrap()
                 .is_empty()
         );
@@ -1861,16 +1859,16 @@ mod tests {
         // 2. Direct resolution M1(B) is accepted.
         let m1 = resolution_commit(repo, &project, &base, &unmarked_b, &[&doc_b], &[id]);
         assert!(
-            verified_acceptance_pairs(repo, &project, &base, &m1, &changed)
+            verified_acceptance_targets(repo, &project, Some(&base), &m1, &targets)
                 .unwrap()
                 .contains(&id)
         );
 
         // 3. Title edit on top of M1(B) and clean divergent merge with local title edit preserve B.
         let after_title = commit_docs(repo, &project, &[&m1], &[&doc_b_title], "title edit");
-        changed.insert(id, (&doc_a, &doc_b_title));
+        targets.insert(id, &doc_b_title);
         assert!(
-            verified_acceptance_pairs(repo, &project, &base, &after_title, &changed)
+            verified_acceptance_targets(repo, &project, Some(&base), &after_title, &targets)
                 .unwrap()
                 .contains(&id)
         );
@@ -1888,19 +1886,25 @@ mod tests {
             &[&doc_b_merged_title],
             "clean divergent carry",
         );
-        changed.insert(id, (&doc_a_local_title, &doc_b_merged_title));
+        targets.insert(id, &doc_b_merged_title);
         assert!(
-            verified_acceptance_pairs(repo, &project, &local_title, &divergent_carry, &changed)
-                .unwrap()
-                .contains(&id)
+            verified_acceptance_targets(
+                repo,
+                &project,
+                Some(&local_title),
+                &divergent_carry,
+                &targets,
+            )
+            .unwrap()
+            .contains(&id)
         );
 
         // 4. Multi-step offline catch-up A -> M1(B) -> M2(C) is accepted.
         let unmarked_c = commit_docs(repo, &project, &[&after_title], &[&doc_c], "unmarked C");
         let m2 = resolution_commit(repo, &project, &after_title, &unmarked_c, &[&doc_c], &[id]);
-        changed.insert(id, (&doc_a, &doc_c));
+        targets.insert(id, &doc_c);
         assert!(
-            verified_acceptance_pairs(repo, &project, &base, &m2, &changed)
+            verified_acceptance_targets(repo, &project, Some(&base), &m2, &targets)
                 .unwrap()
                 .contains(&id)
         );
@@ -1916,9 +1920,9 @@ mod tests {
             &[&doc_b],
             "unmarked reapply B",
         );
-        changed.insert(id, (&doc_a, &doc_b));
+        targets.insert(id, &doc_b);
         assert!(
-            verified_acceptance_pairs(repo, &project, &base, &reapply_b, &changed)
+            verified_acceptance_targets(repo, &project, Some(&base), &reapply_b, &targets)
                 .unwrap()
                 .is_empty()
         );
@@ -1937,12 +1941,12 @@ mod tests {
             "unmarked reapply B after merge revert",
         );
         assert!(
-            verified_acceptance_pairs(
+            verified_acceptance_targets(
                 repo,
                 &project,
-                &base,
+                Some(&base),
                 &reapply_after_merge_revert,
-                &changed,
+                &targets,
             )
             .unwrap()
             .is_empty(),
@@ -1962,7 +1966,7 @@ mod tests {
             &forged_msg,
         );
         assert!(
-            verified_acceptance_pairs(repo, &project, &base, &forged, &changed)
+            verified_acceptance_targets(repo, &project, Some(&base), &forged, &targets)
                 .unwrap()
                 .is_empty()
         );
@@ -1982,9 +1986,15 @@ mod tests {
         let forged_same_parents =
             resolution_commit(repo, &project, &base, &peer_same_a, &[&doc_b], &[id]);
         assert!(
-            verified_acceptance_pairs(repo, &project, &base, &forged_same_parents, &changed)
-                .unwrap()
-                .is_empty(),
+            verified_acceptance_targets(
+                repo,
+                &project,
+                Some(&base),
+                &forged_same_parents,
+                &targets,
+            )
+            .unwrap()
+            .is_empty(),
             "merge whose parents agree on completed acceptance must not authorize a new pair"
         );
 
@@ -2003,9 +2013,15 @@ mod tests {
         let shallow_file = repo.join(".git").join("shallow");
         std::fs::write(&shallow_file, format!("{revert_a}\n")).unwrap();
         assert!(
-            verified_acceptance_pairs(repo, &project, &base, &merge_with_shallow_revert, &changed,)
-                .unwrap()
-                .is_empty(),
+            verified_acceptance_targets(
+                repo,
+                &project,
+                Some(&base),
+                &merge_with_shallow_revert,
+                &targets,
+            )
+            .unwrap()
+            .is_empty(),
             "shallow boundary must not hide supersession when full history is present"
         );
         std::fs::remove_file(&shallow_file).unwrap();
@@ -2034,7 +2050,8 @@ mod tests {
             .join(&t_base[2..]);
         std::fs::remove_file(&missing_obj).unwrap();
         assert!(
-            verified_acceptance_pairs(truncated, &project, &t_base, &t_merge, &changed).is_err(),
+            verified_acceptance_targets(truncated, &project, Some(&t_base), &t_merge, &targets)
+                .is_err(),
             "missing historical commit objects behind a shallow boundary must fail closed"
         );
 
@@ -2133,19 +2150,19 @@ mod tests {
             &[&merged_combined],
             "unmarked clean merge combining criteria + binding",
         );
-        for (label, from_commit, from_doc) in [
-            ("base", base.as_str(), &base_doc),
-            ("criteria-parent", m_crit1.as_str(), &crit1_doc),
-            ("binding-parent", m_bind1.as_str(), &bind1_doc),
+        let combined_targets = BTreeMap::from([(id, &merged_combined)]);
+        for (label, from_commit) in [
+            ("base", base.as_str()),
+            ("criteria-parent", m_crit1.as_str()),
+            ("binding-parent", m_bind1.as_str()),
         ] {
-            let changed = BTreeMap::from([(id, (from_doc, &merged_combined))]);
             assert!(
-                verified_acceptance_pairs(
+                verified_acceptance_targets(
                     repo,
                     &project,
-                    from_commit,
+                    Some(from_commit),
                     &unmarked_combined,
-                    &changed,
+                    &combined_targets,
                 )
                 .unwrap()
                 .is_empty(),
@@ -2160,19 +2177,18 @@ mod tests {
             &[&merged_combined],
             &[id],
         );
-        for (label, from_commit, from_doc) in [
-            ("base", base.as_str(), &base_doc),
-            ("criteria-parent", m_crit1.as_str(), &crit1_doc),
-            ("binding-parent", m_bind1.as_str(), &bind1_doc),
+        for (label, from_commit) in [
+            ("base", base.as_str()),
+            ("criteria-parent", m_crit1.as_str()),
+            ("binding-parent", m_bind1.as_str()),
         ] {
-            let changed = BTreeMap::from([(id, (from_doc, &merged_combined))]);
             assert!(
-                verified_acceptance_pairs(
+                verified_acceptance_targets(
                     repo,
                     &project,
-                    from_commit,
+                    Some(from_commit),
                     &resolved_combined,
-                    &changed,
+                    &combined_targets,
                 )
                 .unwrap()
                 .contains(&id),
@@ -2221,10 +2237,10 @@ mod tests {
             &refs_followup,
             "unrelated follow-up title edit",
         );
-        let batch_changed: BTreeMap<WorkId, (&TaskDocument, &TaskDocument)> = batch_ids
+        let batch_targets: BTreeMap<WorkId, &TaskDocument> = batch_ids
             .iter()
             .enumerate()
-            .map(|(i, &wid)| (wid, (&before_docs[i], &after_docs[i])))
+            .map(|(i, &wid)| (wid, &after_docs[i]))
             .collect();
 
         let log_launches = Arc::new(AtomicUsize::new(0));
@@ -2236,8 +2252,13 @@ mod tests {
                 }
             })))
         });
-        let verified =
-            verified_acceptance_pairs(repo, &project, &batch_base, &batch_tip, &batch_changed);
+        let verified = verified_acceptance_targets(
+            repo,
+            &project,
+            Some(&batch_base),
+            &batch_tip,
+            &batch_targets,
+        );
         crate::task_sync::git::BEFORE_QUERY.with(|cell| {
             cell.replace(prev);
         });
@@ -2276,10 +2297,10 @@ mod tests {
             let unmarked = commit_docs(repo, &project, &[&tip], &doc_refs, &format!("u-{i}"));
             tip = resolution_commit(repo, &project, &tip, &unmarked, &doc_refs, &[sep_ids[i]]);
         }
-        let sep_changed: BTreeMap<WorkId, (&TaskDocument, &TaskDocument)> = sep_ids
+        let sep_targets: BTreeMap<WorkId, &TaskDocument> = sep_ids
             .iter()
             .enumerate()
-            .map(|(i, &wid)| (wid, (&sep_before[i], &sep_after[i])))
+            .map(|(i, &wid)| (wid, &sep_after[i]))
             .collect();
         let sep_logs = Arc::new(AtomicUsize::new(0));
         let sep_logs_hook = Arc::clone(&sep_logs);
@@ -2294,7 +2315,8 @@ mod tests {
                 }
             })))
         });
-        let sep_verified = verified_acceptance_pairs(repo, &project, &sep_base, &tip, &sep_changed);
+        let sep_verified =
+            verified_acceptance_targets(repo, &project, Some(&sep_base), &tip, &sep_targets);
         crate::task_sync::git::BEFORE_QUERY.with(|cell| {
             cell.replace(prev);
         });
@@ -2361,7 +2383,7 @@ mod tests {
             })))
         });
         let chunked_verified = crate::task_sync::git::with_choice_batch_chunk_limit(1024, || {
-            verified_acceptance_pairs(repo, &project, &sep_base, &tip, &sep_changed)
+            verified_acceptance_targets(repo, &project, Some(&sep_base), &tip, &sep_targets)
         });
         crate::task_sync::git::BEFORE_QUERY.with(|cell| {
             cell.replace(prev);
@@ -2398,7 +2420,7 @@ mod tests {
             &[&sib_b],
             "merge settled marker with sibling edits",
         );
-        let sib_changed = BTreeMap::from([(sib_id, (&sib_a, &sib_b))]);
+        let sib_targets = BTreeMap::from([(sib_id, &sib_b)]);
         let sib_merge_bases = Arc::new(AtomicUsize::new(0));
         let sib_mb_hook = Arc::clone(&sib_merge_bases);
         let sib_rev_lists = Arc::new(AtomicUsize::new(0));
@@ -2413,7 +2435,7 @@ mod tests {
             })))
         });
         let sib_res =
-            verified_acceptance_pairs(repo, &project, &sib_base, &sib_merge, &sib_changed);
+            verified_acceptance_targets(repo, &project, Some(&sib_base), &sib_merge, &sib_targets);
         crate::task_sync::git::BEFORE_QUERY.with(|cell| {
             cell.replace(prev);
         });
@@ -2469,12 +2491,12 @@ mod tests {
             "merge settled marker with repaired sibling",
         );
         assert!(
-            verified_acceptance_pairs(
+            verified_acceptance_targets(
                 repo,
                 &project,
-                &sib_base,
+                Some(&sib_base),
                 &merge_with_broken_sibling,
-                &sib_changed,
+                &sib_targets,
             )
             .unwrap()
             .contains(&sib_id),
@@ -2499,12 +2521,12 @@ mod tests {
             "reapply B after broken descendant",
         );
         assert!(
-            verified_acceptance_pairs(
+            verified_acceptance_targets(
                 repo,
                 &project,
-                &sib_base,
+                Some(&sib_base),
                 &reapplied_after_broken,
-                &sib_changed,
+                &sib_targets,
             )
             .unwrap()
             .is_empty(),
