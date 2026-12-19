@@ -72,6 +72,7 @@ fn conflict_id_from_stderr(stderr: &str) -> String {
 }
 
 fn run_sync(host: &Host, extra: &[&str]) -> Value {
+    let mut require_full_apply = false;
     let mut no_push = false;
     let mut include_memories = false;
     let mut origin_machine = None;
@@ -82,6 +83,10 @@ fn run_sync(host: &Host, extra: &[&str]) -> Value {
     let mut supported = true;
     while index < extra.len() {
         match extra[index] {
+            "--require-full-apply" => {
+                require_full_apply = true;
+                index += 1;
+            }
             "--no-push" => {
                 no_push = true;
                 index += 1;
@@ -121,7 +126,7 @@ fn run_sync(host: &Host, extra: &[&str]) -> Value {
             .block_on(host.service().sync_task_folder_with_comparisons(
                 &host.marker,
                 &engram::work_service::FolderSyncOptions {
-                    require_full_apply: false,
+                    require_full_apply,
                     remote,
                     branch,
                     origin_machine,
@@ -137,6 +142,18 @@ fn run_sync(host: &Host, extra: &[&str]) -> Value {
             receipt.held_tasks.is_empty(),
             "in-process sync {extra:?} had held tasks: {:?}",
             receipt.held_tasks
+        );
+        assert!(
+            receipt.withheld_tasks.is_empty(),
+            "in-process sync {extra:?} had withheld tasks: {:?}",
+            receipt.withheld_tasks
+        );
+        assert!(
+            !receipt.publication_status.as_ref().is_some_and(|status| {
+                status.application == engram::work_service::SyncApplication::Partial
+            }),
+            "in-process sync {extra:?} applied partially: {:?}",
+            receipt.publication_status
         );
         return serde_json::to_value(&receipt).unwrap();
     }

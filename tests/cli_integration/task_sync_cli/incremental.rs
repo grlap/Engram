@@ -207,6 +207,39 @@ impl Host {
         )
     }
 
+    fn revise(
+        &self,
+        work_ref: &str,
+        title: Option<&str>,
+        acceptance: Option<&str>,
+        priority: Option<i32>,
+        label: Option<&str>,
+    ) {
+        use engram::verbs::{UpdateAction, UpdateInput};
+        self.verbs()
+            .update(
+                UpdateInput {
+                    work_ref: Some(work_ref.into()),
+                    action: UpdateAction::Revise {
+                        external: None,
+                        clear_external: false,
+                        title: title.map(str::to_owned),
+                        outcome: None,
+                        acceptance: acceptance.map(|criterion| vec![criterion.into()]),
+                        bindings: None,
+                        assignee: None,
+                        priority,
+                        defer: None,
+                        kind: None,
+                        labels: label.into_iter().map(str::to_owned).collect(),
+                        unlabels: Vec::new(),
+                    },
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap();
+    }
+
     fn work(&self, args: &[&str]) {
         use engram::verbs::{
             AddInput, ClaimInput, ForgetInput, NoteInput, RememberInput, UpdateAction, UpdateInput,
@@ -263,6 +296,37 @@ impl Host {
                     )
                     .unwrap();
             }
+            ["note", work_ref, text, "--decision"] => {
+                verbs
+                    .note(
+                        &NoteInput {
+                            work_ref: Some((*work_ref).into()),
+                            text: (*text).into(),
+                            status: false,
+                            decision: true,
+                            refs: Vec::new(),
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+            ["done", work_ref, summary] => {
+                let receipt = verbs
+                    .done(
+                        engram::DoneInput {
+                            work_ref: Some((*work_ref).into()),
+                            summary: Some((*summary).into()),
+                            ..Default::default()
+                        },
+                        now,
+                    )
+                    .unwrap();
+                assert!(
+                    !receipt.owed,
+                    "in-process work done {work_ref:?} returned owed completion refusal: {:?}",
+                    receipt.value
+                );
+            }
             ["remember", text, "--key", key] => {
                 verbs
                     .remember(
@@ -303,52 +367,19 @@ impl Host {
                     .unwrap();
             }
             ["update", work_ref, "--title", title] => {
-                verbs
-                    .update(
-                        UpdateInput {
-                            work_ref: Some((*work_ref).into()),
-                            action: UpdateAction::Revise {
-                                external: None,
-                                clear_external: false,
-                                title: Some((*title).into()),
-                                outcome: None,
-                                acceptance: None,
-                                bindings: None,
-                                assignee: None,
-                                priority: None,
-                                defer: None,
-                                kind: None,
-                                labels: Vec::new(),
-                                unlabels: Vec::new(),
-                            },
-                        },
-                        now,
-                    )
-                    .unwrap();
+                self.revise(work_ref, Some(title), None, None, None);
+            }
+            ["update", work_ref, "--accept", criterion] => {
+                self.revise(work_ref, None, Some(criterion), None, None);
+            }
+            ["update", work_ref, "--title", title, "--accept", criterion] => {
+                self.revise(work_ref, Some(title), Some(criterion), None, None);
+            }
+            ["update", work_ref, "--label", label] => {
+                self.revise(work_ref, None, None, None, Some(label));
             }
             ["update", work_ref, "--priority", priority] => {
-                verbs
-                    .update(
-                        UpdateInput {
-                            work_ref: Some((*work_ref).into()),
-                            action: UpdateAction::Revise {
-                                external: None,
-                                clear_external: false,
-                                title: None,
-                                outcome: None,
-                                acceptance: None,
-                                bindings: None,
-                                assignee: None,
-                                priority: Some(priority.parse().unwrap()),
-                                defer: None,
-                                kind: None,
-                                labels: Vec::new(),
-                                unlabels: Vec::new(),
-                            },
-                        },
-                        now,
-                    )
-                    .unwrap();
+                self.revise(work_ref, None, None, Some(priority.parse().unwrap()), None);
             }
             ["update", work_ref, "--after", prerequisite] => {
                 verbs

@@ -14,21 +14,64 @@ fn seal(host: &Host, task: engram::WorkId) -> Vec<u8> {
     rows.into_iter().next().unwrap()
 }
 
+struct StoreRead {
+    store: SqliteStore,
+    project: ProjectId,
+}
+
+impl StoreRead {
+    fn open(host: &Host) -> Self {
+        let project = ProjectId(PROJECT.into());
+        let store = SqliteStore::open(project_database_path(&host.home, &project)).unwrap();
+        Self { store, project }
+    }
+
+    fn title(&self, task: engram::WorkId) -> String {
+        self.store.get_work_item(task).unwrap().title
+    }
+
+    fn completed_acceptance_and_bindings(&self, task: engram::WorkId) -> (Vec<String>, Vec<Value>) {
+        let item = self.store.get_work_item(task).unwrap();
+        assert_eq!(item.lifecycle, engram::WorkLifecycle::Completed);
+        assert_eq!(item.active_run_id, None);
+        let bindings = item
+            .acceptance_bindings
+            .into_iter()
+            .map(|b| serde_json::to_value(b).unwrap())
+            .collect();
+        (item.acceptance, bindings)
+    }
+
+    fn completion(&self, task: engram::WorkId) -> Value {
+        let tree = self
+            .store
+            .export_task_sync_folder(
+                &self.project,
+                &ExportProfile {
+                    include_notes: false,
+                    origin_machine: None,
+                },
+            )
+            .unwrap()
+            .tree;
+        let doc = tree.tasks.iter().find(|doc| doc.id == task).unwrap();
+        serde_json::to_value(doc.completion.as_ref().unwrap()).unwrap()
+    }
+
+    fn assert_healthy(&self) {
+        assert!(self.store.verify_all().unwrap().is_healthy());
+    }
+}
+
+/// Open a single `SqliteStore` handle for adjacent read/health checks on `host`
+/// and drop it before returning so subsequent CLI calls never contend with it.
+fn with_store<R>(host: &Host, f: impl FnOnce(&StoreRead) -> R) -> R {
+    let scope = StoreRead::open(host);
+    f(&scope)
+}
+
 fn completion(host: &Host, task: engram::WorkId) -> Value {
-    let project = ProjectId(PROJECT.into());
-    let db = SqliteStore::open(project_database_path(&host.home, &project)).unwrap();
-    let tree = db
-        .export_task_sync_folder(
-            &project,
-            &ExportProfile {
-                include_notes: false,
-                origin_machine: None,
-            },
-        )
-        .unwrap()
-        .tree;
-    let doc = tree.tasks.iter().find(|doc| doc.id == task).unwrap();
-    serde_json::to_value(doc.completion.as_ref().unwrap()).unwrap()
+    with_store(host, |read| read.completion(task))
 }
 
 fn choose(incoming: bool) {
@@ -41,12 +84,12 @@ fn choose(incoming: bool) {
         local.work(&["claim", &id]);
     }
     publish_seed(&local, &peer, false);
-    let (task, sibling, held) = if incoming {
+    let (task, sibling, held_work_id, held) = if incoming {
         let [task, sibling, held] = sync_task_ids(&local, ["Shared task", "Other", "Held"]);
-        (task, sibling, Some(held.0.to_string()))
+        (task, sibling, Some(held), Some(held.0.to_string()))
     } else {
         let [task, sibling] = sync_task_ids(&local, ["Shared task", "Other"]);
-        (task, sibling, None)
+        (task, sibling, None, None)
     };
     if let Some(id) = &held {
         start_at_confirmed_head(&local);
@@ -252,35 +295,37 @@ fn choose(incoming: bool) {
         let combined = remote_tip(&upstream);
         assert_ne!(combined, merged);
         assert_eq!(sync_head(&receiver), combined);
-        assert_eq!(completion(&receiver, task), chosen["completion"]);
-        assert_eq!(receiver.title(sibling), "Receiver edit");
+        with_store(&receiver, |read| {
+            assert_eq!(read.completion(task), chosen["completion"]);
+            assert_eq!(read.title(sibling), "Receiver edit");
+        });
         assert_eq!(sync_task_file(&receiver, sibling)["title"], "Receiver edit");
         assert_eq!(seal(&receiver, task), seals[1]);
         run_sync(&receiver, &[]);
         assert_eq!(remote_tip(&upstream), combined);
     }
     run_sync(&peer, &[]);
-    for (host, original) in [(&local, &seals[0]), (&peer, &seals[1])] {
-        if let Some(id) = &held {
-            assert_eq!(title_ref(host, id), "Held on peer");
-        }
-        assert_eq!(completion(host, task), chosen["completion"]);
-        assert_eq!(host.title(sibling), "Independent");
+    for (is_losing, host, original) in
+        [(incoming, &local, &seals[0]), (!incoming, &peer, &seals[1])]
+    {
+        with_store(host, |read| {
+            if let Some(held_id) = held_work_id {
+                assert_eq!(read.title(held_id), "Held on peer");
+            }
+            assert_eq!(read.completion(task), chosen["completion"]);
+            assert_eq!(read.title(sibling), "Independent");
+        });
         run_sync(host, &[]);
         assert_eq!(sync_head(host), merged);
         assert_eq!(remote_tip(&remote), merged);
-        assert_eq!(completion(host, task), chosen["completion"]);
+        with_store(host, |read| {
+            assert_eq!(read.completion(task), chosen["completion"]);
+            if is_losing {
+                read.assert_healthy();
+            }
+        });
         assert_eq!(&seal(host, task), original);
     }
-    let losing = if incoming { &local } else { &peer };
-    let path = project_database_path(&losing.home, &ProjectId(PROJECT.into()));
-    assert!(
-        SqliteStore::open(path)
-            .unwrap()
-            .verify_all()
-            .unwrap()
-            .is_healthy()
-    );
     if !incoming {
         refuse_unverified(&local, &peer, task, &before, &merged, &chosen, &seals);
     }
@@ -387,8 +432,10 @@ fn resolve_later_title(snapshot: &test_support::DirSnapshot, task: engram::WorkI
     let tip = remote_tip(&upstream);
     let message = data_worktree::git(receiver.checkout(), &["show", "-s", "--format=%B", &tip]);
     assert!(!String::from_utf8_lossy(&message).contains("Engram-Completion-Choices"));
-    assert_eq!(&completion(&receiver, task), winner);
-    assert_eq!(receiver.title(task), "Resolved title");
+    with_store(&receiver, |read| {
+        assert_eq!(&read.completion(task), winner);
+        assert_eq!(read.title(task), "Resolved title");
+    });
     assert_eq!(seal(&receiver, task), original);
     run_sync(&receiver, &[]);
     assert_eq!(remote_tip(&upstream), tip);
@@ -924,18 +971,16 @@ fn completed_base_choice(fast_forward: bool) {
         }
         assert_eq!(sync_head(&receiver), before);
         run_sync(&receiver, &[]);
+        let expected_a = if fast_forward { "First" } else { "Local edit" };
+        let expected_done: Value = serde_json::from_slice(&winner).unwrap();
         for (host, seal_before) in [(&resolver, &seals[0]), (&receiver, &seals[1])] {
             assert_eq!(sync_head(host), merged);
-            assert_eq!(
-                host.title(a),
-                if fast_forward { "First" } else { "Local edit" }
-            );
-            assert_eq!(host.title(b), "Peer edit");
             assert_eq!(sync_file(host, &path), winner);
-            assert_eq!(
-                completion(host, task),
-                serde_json::from_slice::<Value>(&winner).unwrap()["completion"]
-            );
+            with_store(host, |read| {
+                assert_eq!(read.title(a), expected_a);
+                assert_eq!(read.title(b), "Peer edit");
+                assert_eq!(read.completion(task), expected_done["completion"]);
+            });
             run_sync(host, &[]);
             assert_eq!(sync_head(host), merged);
             assert_eq!(remote_tip(&remote), merged);
@@ -1077,26 +1122,6 @@ fn explicit_completion_choice_fast_forwards_peer_and_refuses_unchosen_change() {
     choose(false);
 }
 
-fn task_acceptance_and_bindings(host: &Host, task: engram::WorkId) -> (Vec<String>, Vec<Value>) {
-    let project = ProjectId(PROJECT.into());
-    let db = SqliteStore::open(project_database_path(&host.home, &project)).unwrap();
-    let item = db.get_work_item(task).unwrap();
-    assert_eq!(item.lifecycle, engram::WorkLifecycle::Completed);
-    assert_eq!(item.active_run_id, None);
-    let bindings = item
-        .acceptance_bindings
-        .into_iter()
-        .map(|b| serde_json::to_value(b).unwrap())
-        .collect();
-    (item.acceptance, bindings)
-}
-
-fn assert_store_healthy(host: &Host) {
-    let project = ProjectId(PROJECT.into());
-    let db = SqliteStore::open(project_database_path(&host.home, &project)).unwrap();
-    assert!(db.verify_all().unwrap().is_healthy());
-}
-
 fn assert_repeat_sync_is_noop(host: &Host, extra: &[&str]) {
     let tip_before = sync_head(host);
     let mut args = vec!["--json"];
@@ -1112,8 +1137,10 @@ fn assert_repeat_sync_is_noop(host: &Host, extra: &[&str]) {
     assert_eq!(sync_head(host), tip_before);
 }
 
-fn commit_task_overrides_to_remote(
+fn commit_task_overrides_to_remote_ref(
     host: &Host,
+    remote_name: &str,
+    force: bool,
     parent: &str,
     overrides: &[(engram::WorkId, &Value)],
     message: &str,
@@ -1175,12 +1202,22 @@ fn commit_task_overrides_to_remote(
     let tree = run_idx(&["write-tree"]);
     let _ = fs::remove_file(&tmp_index);
     let commit = git_env(&["commit-tree", &tree, "-p", parent, "-m", message]);
-    host.git(&[
-        "push",
-        "origin",
-        &format!("{commit}:refs/heads/engram-data"),
-    ]);
+    let refspec = format!("{commit}:refs/heads/engram-data");
+    if force {
+        host.git(&["push", "--force", remote_name, &refspec]);
+    } else {
+        host.git(&["push", remote_name, &refspec]);
+    }
     commit
+}
+
+fn commit_task_overrides_to_remote(
+    host: &Host,
+    parent: &str,
+    overrides: &[(engram::WorkId, &Value)],
+    message: &str,
+) -> String {
+    commit_task_overrides_to_remote_ref(host, "origin", false, parent, overrides, message)
 }
 
 #[test]
@@ -1353,88 +1390,86 @@ fn completed_task_acceptance_one_sided_strict_merge_identifies_task_and_resolves
     assert_eq!(rows[0]["base"], rows[0]["local"]);
     assert_ne!(rows[0]["local"], rows[0]["incoming"]);
 
-    // Helper to restore the pre-sync snapshot and run one choice through strict
-    // open -> saved-conflict redisplay -> resolve -> peer sync -> repeat no-op -> seal/health verification.
-    let run_choice = |label: &str, chosen_doc: &Value| {
-        let dir = test_support::temp_home().unwrap();
-        let (local, peer, remote) = restore_hosts(dir.path(), &pre_sync_snapshot);
-        local.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
-        peer.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
+    // Redisplay of the saved conflict on the current CLI must still identify
+    // ONLY the actually-refused task ID without exposing unrelated content or
+    // misattributing the local-only completed task.
+    let redisplay = plain_sync(&local, &["--require-full-apply", "--json"]);
+    let r_err = String::from_utf8(redisplay.stderr).unwrap();
+    assert!(
+        !redisplay.status.success(),
+        "saved-conflict redisplay: {r_err}"
+    );
+    assert!(
+        r_err.contains(&format!("task={}", completed_id.0))
+            && r_err.contains(&format!("conflict_id={conflict_id}"))
+            && r_err.contains("code=completed_acceptance_conflict")
+            && !r_err.contains(&unrelated_id.0.to_string())
+            && !r_err.contains(&local_only_done_id.0.to_string()),
+        "saved conflict redisplay failed:\n{r_err}"
+    );
 
-        let opened = plain_sync(&local, &["--require-full-apply", "--json"]);
-        let o_err = String::from_utf8(opened.stderr).unwrap();
-        assert!(!opened.status.success(), "{label}: {o_err}");
-        let cid = conflict_id_from_stderr(&o_err);
+    // Resolve one choice on an already-opened conflict -> peer sync ->
+    // single read-scope verification per host -> unchanged repeat sync.
+    let settle_opened_choice =
+        |label: &str, local: &Host, peer: &Host, remote: &Path, cid: &str, chosen_doc: &Value| {
+            write_conflict_task(local, cid, completed_id, chosen_doc);
 
-        // Redisplay of the saved conflict on the current CLI must still
-        // identify ONLY the actually-refused task ID without exposing
-        // unrelated content or misattributing the local-only completed task.
-        let redisplay = plain_sync(&local, &["--require-full-apply", "--json"]);
-        let r_err = String::from_utf8(redisplay.stderr).unwrap();
-        assert!(!redisplay.status.success(), "{label}: {r_err}");
-        assert!(
-            r_err.contains(&format!("task={}", completed_id.0))
-                && r_err.contains(&format!("conflict_id={cid}"))
-                && r_err.contains("code=completed_acceptance_conflict")
-                && !r_err.contains(&unrelated_id.0.to_string())
-                && !r_err.contains(&local_only_done_id.0.to_string()),
-            "{label}: saved conflict redisplay failed:\n{r_err}"
-        );
+            let resolved = plain_sync(
+                local,
+                &["--require-full-apply", "--json", "--resolve-conflict", cid],
+            );
+            let r_out = String::from_utf8(resolved.stdout).unwrap();
+            let r_err = String::from_utf8(resolved.stderr).unwrap();
+            assert!(
+                resolved.status.success(),
+                "{label}: resolve failed:\nstdout={r_out}\nstderr={r_err}"
+            );
+            let merged_head = sync_head(local);
+            assert_eq!(remote_tip(remote), merged_head, "{label}");
+            assert_eq!(seal(local, completed_id), local_seal_before, "{label}");
 
-        let task_file = local
-            .checkout()
-            .join(".engram-conflicts")
-            .join(&cid)
-            .join(".engram/tasks")
-            .join(format!("{}.json", completed_id.0));
-        let mut bytes = serde_json::to_vec_pretty(chosen_doc).unwrap();
-        bytes.push(b'\n');
-        fs::write(&task_file, bytes).unwrap();
+            // Peer syncs via real CLI and converges on the chosen criteria &
+            // bindings without reopening the task.
+            let peer_synced = plain_sync(peer, &["--require-full-apply", "--json"]);
+            let p_err = String::from_utf8(peer_synced.stderr).unwrap();
+            assert!(
+                peer_synced.status.success(),
+                "{label}: peer sync failed:\n{p_err}"
+            );
+            assert_eq!(sync_head(peer), merged_head, "{label}");
 
-        let resolved = plain_sync(
-            &local,
-            &["--require-full-apply", "--json", "--resolve-conflict", &cid],
-        );
-        let r_out = String::from_utf8(resolved.stdout).unwrap();
-        let r_err = String::from_utf8(resolved.stderr).unwrap();
-        assert!(
-            resolved.status.success(),
-            "{label}: resolve failed:\nstdout={r_out}\nstderr={r_err}"
-        );
-        let merged_head = sync_head(&local);
-        assert_eq!(remote_tip(&remote), merged_head, "{label}");
-        assert_eq!(seal(&local, completed_id), local_seal_before, "{label}");
-        assert_eq!(local.title(independent_id), "Independent local update");
+            let expected_acc: Vec<String> =
+                serde_json::from_value(chosen_doc["acceptance"].clone()).unwrap();
+            let expected_bindings: Vec<Value> =
+                serde_json::from_value(chosen_doc["acceptance_bindings"].clone()).unwrap();
+            for host in [local, peer] {
+                with_store(host, |read| {
+                    assert_eq!(
+                        read.title(independent_id),
+                        "Independent local update",
+                        "{label}"
+                    );
+                    let (acc, bindings) = read.completed_acceptance_and_bindings(completed_id);
+                    assert_eq!(acc, expected_acc, "{label}");
+                    assert_eq!(bindings, expected_bindings, "{label}");
+                    read.assert_healthy();
+                });
+                assert_repeat_sync_is_noop(host, &["--require-full-apply"]);
+            }
+        };
 
-        // Peer syncs via existing route and converges on the chosen criteria &
-        // bindings without reopening the task.
-        let peer_synced = plain_sync(&peer, &["--require-full-apply", "--json"]);
-        let p_err = String::from_utf8(peer_synced.stderr).unwrap();
-        assert!(
-            peer_synced.status.success(),
-            "{label}: peer sync failed:\n{p_err}"
-        );
-        assert_eq!(sync_head(&peer), merged_head, "{label}");
-        assert_eq!(peer.title(independent_id), "Independent local update");
+    // 1. Local choice reuses the conflict already opened and verified above.
+    settle_opened_choice(
+        "local",
+        &local,
+        &peer,
+        &remote,
+        &conflict_id,
+        &local_doc_before,
+    );
 
-        let expected_acc: Vec<String> =
-            serde_json::from_value(chosen_doc["acceptance"].clone()).unwrap();
-        let expected_bindings: Vec<Value> =
-            serde_json::from_value(chosen_doc["acceptance_bindings"].clone()).unwrap();
-        for host in [&local, &peer] {
-            let (acc, bindings) = task_acceptance_and_bindings(host, completed_id);
-            assert_eq!(acc, expected_acc, "{label}");
-            assert_eq!(bindings, expected_bindings, "{label}");
-            assert_store_healthy(host);
-            assert_repeat_sync_is_noop(host, &["--require-full-apply"]);
-        }
-    };
-
-    // 1. Local choice
-    run_choice("local", &local_doc_before);
-    // 2. Peer choice
-    run_choice("peer", &peer_doc_before);
-    // 3. Reconciled choice
+    // 2. Peer choice and 3. Reconciled choice each restore the pre-sync
+    // snapshot, open their own conflict, and settle through the same flow.
     let mut reconciled_doc = local_doc_before.clone();
     reconciled_doc["acceptance"] = serde_json::json!([
         "Original sealed criterion",
@@ -1448,26 +1483,25 @@ fn completed_task_acceptance_one_sided_strict_merge_identifies_task_and_resolves
             }
         }
     ]);
-    run_choice("reconciled", &reconciled_doc);
+    for (label, chosen_doc) in [("peer", &peer_doc_before), ("reconciled", &reconciled_doc)] {
+        let dir = test_support::temp_home().unwrap();
+        let (local, peer, remote) = restore_hosts(dir.path(), &pre_sync_snapshot);
+        let opened = plain_sync(&local, &["--require-full-apply", "--json"]);
+        let o_err = String::from_utf8(opened.stderr).unwrap();
+        assert!(!opened.status.success(), "{label}: {o_err}");
+        let cid = conflict_id_from_stderr(&o_err);
+        settle_opened_choice(label, &local, &peer, &remote, &cid, chosen_doc);
+    }
 }
 
-#[test]
-fn completed_task_acceptance_competing_and_bindings_only_resolve_through_existing_path() {
-    let fixture = test_support::temp_home().unwrap();
-    let (local, peer, remote) = new_hosts(fixture.path());
-    let target_ref = local.add_ref("Completed bindings and competing target");
-    local.work(&["update", &target_ref, "--accept", "Initial criterion A"]);
-    complete(&local, &target_ref, "Initial completion");
-    publish_seed(&local, &peer, false);
-    for host in [&local, &peer] {
-        start_at_confirmed_head(host);
-    }
-    let target_id = sync_task_id(&local, "Completed bindings and competing target");
-    let local_seal_before = seal(&local, target_id);
-
-    // Part 1: Fast-forward bindings-only refusal on a completed task.
-    let peer_tip = sync_head(&peer);
-    let mut peer_bindings_doc = sync_task_file(&peer, target_id);
+fn verify_fast_forward_bindings_only_refusal_resolves_and_syncs(
+    local: &Host,
+    peer: &Host,
+    target_id: engram::WorkId,
+    local_seal_before: &[u8],
+) {
+    let peer_tip = sync_head(peer);
+    let mut peer_bindings_doc = sync_task_file(peer, target_id);
     peer_bindings_doc["acceptance_bindings"] = serde_json::json!([
         {
             "criterion": 1,
@@ -1477,12 +1511,12 @@ fn completed_task_acceptance_competing_and_bindings_only_resolve_through_existin
         }
     ]);
     commit_task_overrides_to_remote(
-        &peer,
+        peer,
         &peer_tip,
         &[(target_id, &peer_bindings_doc)],
         "Peer bindings-only change on completed task",
     );
-    let ff_refused = plain_sync(&local, &["--require-full-apply", "--json"]);
+    let ff_refused = plain_sync(local, &["--require-full-apply", "--json"]);
     let ff_err = String::from_utf8(ff_refused.stderr).unwrap();
     assert!(!ff_refused.status.success(), "{ff_err}");
     assert!(
@@ -1496,7 +1530,7 @@ fn completed_task_acceptance_competing_and_bindings_only_resolve_through_existin
     let ff_conflict = conflict_id_from_stderr(&ff_err);
     // Accept peer's bindings-only edit via existing resolve/resume.
     let ff_resolved = plain_sync(
-        &local,
+        local,
         &[
             "--require-full-apply",
             "--json",
@@ -1509,20 +1543,24 @@ fn completed_task_acceptance_competing_and_bindings_only_resolve_through_existin
         "{}",
         String::from_utf8_lossy(&ff_resolved.stderr)
     );
-    assert_eq!(seal(&local, target_id), local_seal_before);
-    run_sync(&peer, &["--require-full-apply"]);
-    for host in [&local, &peer] {
-        let (_, bindings) = task_acceptance_and_bindings(host, target_id);
-        assert_eq!(bindings.len(), 1);
-        assert_eq!(bindings[0]["requirement"]["check_kind"], "test");
-        assert_store_healthy(host);
+    assert_eq!(seal(local, target_id), local_seal_before);
+    run_sync(peer, &["--require-full-apply"]);
+    for host in [local, peer] {
+        with_store(host, |read| {
+            let (_, bindings) = read.completed_acceptance_and_bindings(target_id);
+            assert_eq!(bindings.len(), 1);
+            assert_eq!(bindings[0]["requirement"]["check_kind"], "test");
+            read.assert_healthy();
+        });
         assert_repeat_sync_is_noop(host, &["--require-full-apply"]);
     }
+}
 
-    // Part 2: Competing criteria edits on an open task completed on both hosts
-    // (real Git text conflict on a completed task) resolved to a reconciled
-    // criteria list while keeping peer's completion identity and preserving
-    // both hosts' local seals.
+fn verify_competing_completed_criteria_text_conflict_reconciles_and_preserves_seals(
+    local: &Host,
+    peer: &Host,
+    remote: &Path,
+) {
     let competing_ref = local.add_ref("Competing completed criteria task");
     local.work(&[
         "update",
@@ -1530,9 +1568,9 @@ fn completed_task_acceptance_competing_and_bindings_only_resolve_through_existin
         "--accept",
         "Shared base criterion",
     ]);
-    run_sync(&local, &[]);
-    run_sync(&peer, &[]);
-    let competing_id = sync_task_id(&local, "Competing completed criteria task");
+    run_sync(local, &[]);
+    run_sync(peer, &[]);
+    let competing_id = sync_task_id(local, "Competing completed criteria task");
     local.work(&[
         "update",
         &competing_ref,
@@ -1546,7 +1584,7 @@ fn completed_task_acceptance_competing_and_bindings_only_resolve_through_existin
         "Peer competing criterion",
     ]);
     let now = chrono::Utc::now();
-    for (host, actor, seconds) in [(&local, "first", 0), (&peer, "second", 1)] {
+    for (host, actor, seconds) in [(local, "first", 0), (peer, "second", 1)] {
         let verbs = engram::verbs::AgentVerbs::new(
             project_database_path(&host.home, &ProjectId(PROJECT.into())),
             ProjectId(PROJECT.into()),
@@ -1575,19 +1613,17 @@ fn completed_task_acceptance_competing_and_bindings_only_resolve_through_existin
             )
             .unwrap();
     }
-    let competing_seals = [seal(&local, competing_id), seal(&peer, competing_id)];
-    run_sync(&peer, &[]);
+    let competing_seals = [seal(local, competing_id), seal(peer, competing_id)];
+    run_sync(peer, &[]);
 
-    let text_conflict = plain_sync(&local, &[]);
+    let text_conflict = plain_sync(local, &[]);
     let tc_err = String::from_utf8(text_conflict.stderr).unwrap();
     assert!(!text_conflict.status.success(), "{tc_err}");
     assert!(tc_err.contains("merge has conflicts"), "{tc_err}");
     let tc_id = conflict_id_from_stderr(&tc_err);
-    let mut reconciled = sync_task_file(&peer, competing_id);
+    let mut reconciled = sync_task_file(peer, competing_id);
     reconciled["acceptance"] =
         serde_json::json!(["Local competing criterion", "Peer competing criterion"]);
-    let mut r_bytes = serde_json::to_vec_pretty(&reconciled).unwrap();
-    r_bytes.push(b'\n');
     let conflict_root = local
         .checkout()
         .join(".engram-conflicts")
@@ -1595,33 +1631,56 @@ fn completed_task_acceptance_competing_and_bindings_only_resolve_through_existin
         .join(".engram");
     fs::write(
         conflict_root.join("project.json"),
-        sync_file(&local, ".engram/project.json"),
+        sync_file(local, ".engram/project.json"),
     )
     .unwrap();
-    fs::write(
-        conflict_root.join(format!("tasks/{}.json", competing_id.0)),
-        r_bytes,
-    )
-    .unwrap();
-    let tc_resolved = plain_sync(&local, &["--resolve-conflict", &tc_id]);
+    write_conflict_task(local, &tc_id, competing_id, &reconciled);
+    let tc_resolved = plain_sync(local, &["--resolve-conflict", &tc_id]);
     assert!(
         tc_resolved.status.success(),
         "{}",
         String::from_utf8_lossy(&tc_resolved.stderr)
     );
-    assert_eq!(remote_tip(&remote), sync_head(&local));
-    assert_eq!(seal(&local, competing_id), competing_seals[0]);
-    run_sync(&peer, &[]);
-    assert_eq!(seal(&peer, competing_id), competing_seals[1]);
-    for host in [&local, &peer] {
-        let (acc, _) = task_acceptance_and_bindings(host, competing_id);
-        assert_eq!(
-            acc,
-            vec!["Local competing criterion", "Peer competing criterion"]
-        );
-        assert_store_healthy(host);
+    assert_eq!(remote_tip(remote), sync_head(local));
+    assert_eq!(seal(local, competing_id), competing_seals[0]);
+    run_sync(peer, &[]);
+    assert_eq!(seal(peer, competing_id), competing_seals[1]);
+    for host in [local, peer] {
+        with_store(host, |read| {
+            let (acc, _) = read.completed_acceptance_and_bindings(competing_id);
+            assert_eq!(
+                acc,
+                vec!["Local competing criterion", "Peer competing criterion"]
+            );
+            read.assert_healthy();
+        });
         assert_repeat_sync_is_noop(host, &[]);
     }
+}
+
+#[test]
+fn completed_task_acceptance_competing_and_bindings_only_resolve_through_existing_path() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let target_ref = local.add_ref("Completed bindings and competing target");
+    local.work(&["update", &target_ref, "--accept", "Initial criterion A"]);
+    complete(&local, &target_ref, "Initial completion");
+    publish_seed(&local, &peer, false);
+    for host in [&local, &peer] {
+        start_at_confirmed_head(host);
+    }
+    let target_id = sync_task_id(&local, "Completed bindings and competing target");
+    let local_seal_before = seal(&local, target_id);
+
+    verify_fast_forward_bindings_only_refusal_resolves_and_syncs(
+        &local,
+        &peer,
+        target_id,
+        &local_seal_before,
+    );
+    verify_competing_completed_criteria_text_conflict_reconciles_and_preserves_seals(
+        &local, &peer, &remote,
+    );
 }
 
 fn assert_mixed_redisplay(host: &Host, comp_id: engram::WorkId, acc_id: engram::WorkId) {
@@ -1666,67 +1725,33 @@ fn write_conflict_task(host: &Host, cid: &str, id: engram::WorkId, doc: &Value) 
     .unwrap();
 }
 
-#[test]
-fn completed_task_acceptance_chain_catchup_and_mixed_completion_refusals() {
-    let fixture = test_support::temp_home().unwrap();
-    let (local, peer, remote) = new_hosts(fixture.path());
-    let laggard = Host::new(fixture.path(), "laggard");
-    let kind_observer = Host::new(fixture.path(), "kind-observer");
-    let revert_observer = Host::new(fixture.path(), "revert-observer");
-    for extra in [&laggard, &kind_observer, &revert_observer] {
-        extra.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
-    }
-
-    let chain_ref = local.add_ref("Multi-step chain target");
-    let kind_ref = local.add_ref("Unsupported kind target");
-    let mixed_comp_ref = local.add_ref("Mixed completion target");
-    let mixed_acc_ref = local.add_ref("Mixed acceptance bindings target");
-    local.work(&["update", &chain_ref, "--accept", "Chain criteria A"]);
-    local.work(&["claim", &chain_ref]);
-    local.work(&["done", &chain_ref, "Chain completed"]);
-    local.work(&["update", &mixed_acc_ref, "--accept", "Mixed base criterion"]);
-    local.work(&["claim", &mixed_acc_ref]);
-    local.work(&["done", &mixed_acc_ref, "Mixed acc completed"]);
-    publish_seed(&local, &peer, false);
-    for extra in [&laggard, &kind_observer, &revert_observer] {
-        extra.merge_from(&local);
-        extra.receipt("import", &["--empty-basis"]);
-    }
-    for host in [&local, &peer, &laggard, &kind_observer, &revert_observer] {
-        start_at_confirmed_head(host);
-    }
-    let [chain_id, kind_id, mixed_comp_id, mixed_acc_id] = sync_task_ids(
-        &local,
-        [
-            "Multi-step chain target",
-            "Unsupported kind target",
-            "Mixed completion target",
-            "Mixed acceptance bindings target",
-        ],
-    );
-    let local_chain_seal = seal(&local, chain_id);
-
-    // 1. Multi-step peer catch-up chain (A -> B -> C): resolve A -> B then
-    // B -> C on local while laggard stays at A, then laggard catches up
-    // directly from A to C in one strict sync without manual re-resolution.
+fn verify_offline_catchup_across_verified_acceptance_chain(
+    local: &Host,
+    laggard: &Host,
+    chain_id: engram::WorkId,
+    local_chain_seal: &[u8],
+) {
+    // Resolve A -> B then B -> C on local while laggard stays at A, then
+    // laggard catches up directly from A to C in one real CLI strict sync
+    // without manual re-resolution.
     for (step_label, next_criterion) in
         [("step1", "Chain criteria B"), ("step2", "Chain criteria C")]
     {
-        let tip = sync_head(&local);
-        let mut peer_edit = sync_task_file(&local, chain_id);
+        let tip = sync_head(local);
+        let mut peer_edit = sync_task_file(local, chain_id);
         peer_edit["acceptance"] = serde_json::json!([next_criterion]);
         commit_task_overrides_to_remote(
-            &local,
+            local,
             &tip,
             &[(chain_id, &peer_edit)],
             &format!("Chain {step_label}"),
         );
-        let refused = plain_sync(&local, &["--require-full-apply", "--json"]);
+        let refused = plain_sync(local, &["--require-full-apply", "--json"]);
         let err = String::from_utf8(refused.stderr).unwrap();
         assert!(!refused.status.success(), "{step_label}: {err}");
         let cid = conflict_id_from_stderr(&err);
         let resolved = plain_sync(
-            &local,
+            local,
             &["--require-full-apply", "--json", "--resolve-conflict", &cid],
         );
         assert!(
@@ -1735,58 +1760,200 @@ fn completed_task_acceptance_chain_catchup_and_mixed_completion_refusals() {
             String::from_utf8_lossy(&resolved.stderr)
         );
     }
-    let catchup = plain_sync(&laggard, &["--require-full-apply", "--json"]);
+    let catchup = plain_sync(laggard, &["--require-full-apply", "--json"]);
     assert!(
         catchup.status.success(),
         "laggard catch-up A->B->C failed: {}",
         String::from_utf8_lossy(&catchup.stderr)
     );
-    let (laggard_acc, _) = task_acceptance_and_bindings(&laggard, chain_id);
-    assert_eq!(laggard_acc, vec!["Chain criteria C"]);
-    assert_eq!(seal(&local, chain_id), local_chain_seal);
-    assert_store_healthy(&laggard);
+    with_store(laggard, |read| {
+        let (laggard_acc, _) = read.completed_acceptance_and_bindings(chain_id);
+        assert_eq!(laggard_acc, vec!["Chain criteria C"]);
+        read.assert_healthy();
+    });
+    assert_eq!(seal(local, chain_id), local_chain_seal);
+}
 
-    // 2. Mixed candidate refusing BOTH one task's completion identity AND
-    // another completed task's acceptance_bindings in a single divergent merge:
+fn verify_non_acceptance_kind_conflict_ignores_verified_acceptance_chain(
+    local: &Host,
+    kind_observer: &Host,
+    chain_id: engram::WorkId,
+    kind_id: engram::WorkId,
+    kind_ref: &str,
+) {
+    // New-build non-acceptance validation conflict (`kind` change on
+    // `kind_id`) alongside the already-verified acceptance chain on `chain_id`
+    // (`kind_observer` is still at A so it sees verified A->C on `chain_id`
+    // AND unsupported `kind` change on `kind_id`): opening and redisplay must
+    // NOT misattribute `chain_id` or hide `kind_id`.
+    let tip = sync_head(local);
+    let mut bad_kind = sync_task_file(local, kind_id);
+    bad_kind["kind"] = serde_json::json!("bug");
+    commit_task_overrides_to_remote(
+        local,
+        &tip,
+        &[(kind_id, &bad_kind)],
+        "Unsupported kind edit after verified acceptance chain",
+    );
+    kind_observer.work(&["update", kind_ref, "--label", "observer-tag"]);
+    let kind_refused = plain_sync(kind_observer, &["--require-full-apply", "--json"]);
+    let kind_err = String::from_utf8(kind_refused.stderr).unwrap();
+    assert!(!kind_refused.status.success(), "{kind_err}");
+    assert!(
+        !kind_err.contains(&chain_id.0.to_string())
+            && !kind_err.contains("completed_acceptance_conflict")
+            && kind_err.contains(&kind_id.0.to_string()),
+        "verified acceptance task must not be misattributed on opening:\n{kind_err}"
+    );
+    let kind_redisplay = plain_sync(kind_observer, &["--require-full-apply", "--json"]);
+    let kind_r_err = String::from_utf8(kind_redisplay.stderr).unwrap();
+    assert!(!kind_redisplay.status.success(), "{kind_r_err}");
+    assert!(
+        !kind_r_err.contains(&chain_id.0.to_string())
+            && !kind_r_err.contains("completed_acceptance_conflict")
+            && kind_r_err.contains(&kind_id.0.to_string()),
+        "redisplay of non-acceptance validation conflict misattributed verified acceptance task:\n{kind_r_err}"
+    );
+}
+
+fn verify_unmarked_revert_of_verified_acceptance_chain_is_refused(
+    local: &Host,
+    remote: &Path,
+    revert_observer: &Host,
+    laggard: &Host,
+    chain_id: engram::WorkId,
+    kind_id: engram::WorkId,
+) {
+    // Superseded choice during catch-up (A -> B -> C -> unmarked B): an
+    // unmarked commit reverting `chain_id` from C back to B must be refused by
+    // `revert_observer` (still at A) just as by `laggard` (at C) — never
+    // treating the older A->B marker as authorizing the later unmarked edit.
+    let mut restored_kind = sync_task_file(local, kind_id);
+    restored_kind["kind"] = serde_json::json!("task");
+    let mut unmarked_revert = sync_task_file(local, chain_id);
+    unmarked_revert["acceptance"] = serde_json::json!(["Chain criteria B"]);
+    commit_task_overrides_to_remote(
+        local,
+        &remote_tip(remote),
+        &[(kind_id, &restored_kind), (chain_id, &unmarked_revert)],
+        "Unmarked revert from C back to previously chosen B",
+    );
+    for (label, observer) in [("at_A", revert_observer), ("at_C", laggard)] {
+        let rev_refused = plain_sync(observer, &["--require-full-apply", "--json"]);
+        let rev_err = String::from_utf8(rev_refused.stderr).unwrap();
+        assert!(
+            !rev_refused.status.success(),
+            "{label}: unmarked revert C->B must be refused"
+        );
+        assert!(
+            rev_err.contains(&format!("task={}", chain_id.0))
+                && rev_err.contains("code=completed_acceptance_conflict"),
+            "{label}: expected completed_acceptance_conflict on unmarked revert:\n{rev_err}"
+        );
+    }
+}
+
+#[test]
+fn completed_task_acceptance_chain_catchup_and_revert_guards() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, laggard, remote) = new_hosts(fixture.path());
+    let kind_observer = Host::new(fixture.path(), "kind-observer");
+    let revert_observer = Host::new(fixture.path(), "revert-observer");
+    for extra in [&kind_observer, &revert_observer] {
+        extra.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    }
+
+    let chain_ref = local.add_ref("Multi-step chain target");
+    let kind_ref = local.add_ref("Unsupported kind target");
+    local.work(&["update", &chain_ref, "--accept", "Chain criteria A"]);
+    local.work(&["claim", &chain_ref]);
+    local.work(&["done", &chain_ref, "Chain completed"]);
+    publish_seed(&local, &laggard, false);
+    for extra in [&kind_observer, &revert_observer] {
+        extra.merge_from(&local);
+        extra.receipt("import", &["--empty-basis"]);
+    }
+    for host in [&local, &laggard, &kind_observer, &revert_observer] {
+        start_at_confirmed_head(host);
+    }
+    let [chain_id, kind_id] = sync_task_ids(
+        &local,
+        ["Multi-step chain target", "Unsupported kind target"],
+    );
+    let local_chain_seal = seal(&local, chain_id);
+
+    verify_offline_catchup_across_verified_acceptance_chain(
+        &local,
+        &laggard,
+        chain_id,
+        &local_chain_seal,
+    );
+    verify_non_acceptance_kind_conflict_ignores_verified_acceptance_chain(
+        &local,
+        &kind_observer,
+        chain_id,
+        kind_id,
+        &kind_ref,
+    );
+    verify_unmarked_revert_of_verified_acceptance_chain_is_refused(
+        &local,
+        &remote,
+        &revert_observer,
+        &laggard,
+        chain_id,
+        kind_id,
+    );
+}
+
+fn verify_divergent_completion_and_acceptance_bindings_resolve_together(
+    fixture_root: &Path,
+    local: &Host,
+    refs: (&str, &str),
+    ids: (engram::WorkId, engram::WorkId),
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let (mixed_comp_ref, divergent_ref) = refs;
+    let (mixed_comp_id, mixed_acc_id) = ids;
+    // Mixed candidate refusing BOTH one task's completion identity AND another
+    // completed task's acceptance_bindings in a single divergent merge:
     // opening identifies BOTH with per-task code/field, one resolve+resume
     // settles BOTH with both markers, and local converges cleanly.
-    run_sync(&peer, &[]);
-    let now = chrono::Utc::now();
-    for (host, actor, seconds) in [(&local, "first", 0), (&peer, "second", 1)] {
-        let verbs = engram::verbs::AgentVerbs::new(
-            project_database_path(&host.home, &ProjectId(PROJECT.into())),
-            ProjectId(PROJECT.into()),
-            actor.into(),
-            engram::SessionId(actor.into()),
-            None,
-        );
-        verbs
-            .claim(
-                engram::verbs::ClaimInput {
-                    work_ref: mixed_comp_ref.clone(),
-                    ttl_seconds: None,
-                    recover: None,
-                },
-                now,
-            )
-            .unwrap();
-        verbs
-            .done(
-                engram::DoneInput {
-                    work_ref: Some(mixed_comp_ref.clone()),
-                    summary: Some("Mixed competing completion".into()),
-                    ..Default::default()
-                },
-                now + chrono::Duration::seconds(seconds),
-            )
-            .unwrap();
-    }
-    let mixed_acc_seal_local = seal(&local, mixed_acc_id);
-    run_sync(&local, &[]);
-    let local_tip = sync_head(&local);
-    let mut peer_comp_doc = sync_task_file(&local, mixed_comp_id);
-    peer_comp_doc["completion"] = completion(&peer, mixed_comp_id);
-    let mut peer_acc_doc = sync_task_file(&local, mixed_acc_id);
+    let verbs = engram::verbs::AgentVerbs::new(
+        project_database_path(&local.home, &ProjectId(PROJECT.into())),
+        ProjectId(PROJECT.into()),
+        "first".into(),
+        engram::SessionId("first".into()),
+        None,
+    );
+    verbs
+        .claim(
+            engram::verbs::ClaimInput {
+                work_ref: mixed_comp_ref.to_owned(),
+                ttl_seconds: None,
+                recover: None,
+            },
+            now,
+        )
+        .unwrap();
+    let done_receipt = verbs
+        .done(
+            engram::DoneInput {
+                work_ref: Some(mixed_comp_ref.to_owned()),
+                summary: Some("Mixed competing completion".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    assert!(!done_receipt.owed, "{:?}", done_receipt.value);
+    let mixed_acc_seal_local = seal(local, mixed_acc_id);
+    run_sync(local, &[]);
+    let local_tip = sync_head(local);
+    let mut peer_comp_doc = sync_task_file(local, mixed_comp_id);
+    peer_comp_doc["completion"]["actor"]["actor_id"] = serde_json::json!("second");
+    peer_comp_doc["completion"]["completed_at"] =
+        serde_json::json!((now + chrono::Duration::seconds(1)).to_rfc3339());
+    let mut peer_acc_doc = sync_task_file(local, mixed_acc_id);
     peer_acc_doc["acceptance_bindings"] = serde_json::json!([
         {
             "criterion": 1,
@@ -1795,9 +1962,9 @@ fn completed_task_acceptance_chain_catchup_and_mixed_completion_refusals() {
             }
         }
     ]);
-    local.work(&["update", &kind_ref, "--title", "Local divergent edit"]);
+    local.work(&["update", divergent_ref, "--title", "Local divergent edit"]);
     commit_task_overrides_to_remote(
-        &local,
+        local,
         &local_tip,
         &[
             (mixed_comp_id, &peer_comp_doc),
@@ -1805,9 +1972,9 @@ fn completed_task_acceptance_chain_catchup_and_mixed_completion_refusals() {
         ],
         "Mixed completion + completed acceptance_bindings refusal",
     );
-    let mixed_cmp_dir = fixture.path().join("mixed-cmp");
+    let mixed_cmp_dir = fixture_root.join("mixed-cmp");
     let mixed_refused = plain_sync(
-        &local,
+        local,
         &[
             "--require-full-apply",
             "--json",
@@ -1851,14 +2018,14 @@ fn completed_task_acceptance_chain_catchup_and_mixed_completion_refusals() {
     );
 
     // Saved-conflict redisplay must preserve both tasks and fields.
-    assert_mixed_redisplay(&local, mixed_comp_id, mixed_acc_id);
+    assert_mixed_redisplay(local, mixed_comp_id, mixed_acc_id);
 
     // Resolve BOTH in one pass: select peer's completion on `mixed_comp_id`
     // and peer's bindings on `mixed_acc_id` inside the isolated conflict dir.
-    write_conflict_task(&local, &mixed_cid, mixed_comp_id, &peer_comp_doc);
-    write_conflict_task(&local, &mixed_cid, mixed_acc_id, &peer_acc_doc);
+    write_conflict_task(local, &mixed_cid, mixed_comp_id, &peer_comp_doc);
+    write_conflict_task(local, &mixed_cid, mixed_acc_id, &peer_acc_doc);
     let mixed_resolved = plain_sync(
-        &local,
+        local,
         &[
             "--require-full-apply",
             "--json",
@@ -1871,32 +2038,40 @@ fn completed_task_acceptance_chain_catchup_and_mixed_completion_refusals() {
         "mixed resolve failed: {}",
         String::from_utf8_lossy(&mixed_resolved.stderr)
     );
-    assert_eq!(seal(&local, mixed_acc_id), mixed_acc_seal_local);
-    let (_, local_mixed_bindings) = task_acceptance_and_bindings(&local, mixed_acc_id);
-    assert_eq!(local_mixed_bindings.len(), 1);
-    assert_eq!(local_mixed_bindings[0]["requirement"]["check_kind"], "test");
-    assert_store_healthy(&local);
-    assert_repeat_sync_is_noop(&local, &["--require-full-apply"]);
+    assert_eq!(seal(local, mixed_acc_id), mixed_acc_seal_local);
+    with_store(local, |read| {
+        let (_, local_mixed_bindings) = read.completed_acceptance_and_bindings(mixed_acc_id);
+        assert_eq!(local_mixed_bindings.len(), 1);
+        assert_eq!(local_mixed_bindings[0]["requirement"]["check_kind"], "test");
+        read.assert_healthy();
+    });
+    assert_repeat_sync_is_noop(local, &["--require-full-apply"]);
+}
 
-    // 3. Same-task mixed Completion + Acceptance on strict fast-forward:
-    // remote changes BOTH completion identity AND acceptance criteria on
+fn verify_same_task_fast_forward_completion_and_acceptance_resolve_together(
+    local: &Host,
+    mixed_comp_id: engram::WorkId,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    // Same-task mixed Completion + Acceptance on strict fast-forward: remote
+    // changes BOTH completion identity AND acceptance criteria on
     // `mixed_comp_id` in one fast-forward commit. Strict sync must open the
     // conflict naming both fields, and one resolve+resume applying peer's
     // completion with reconciled criteria must succeed.
-    let tip_after_mixed = sync_head(&local);
-    let same_task_seal_local = seal(&local, mixed_comp_id);
-    let mut same_task_incoming = sync_task_file(&local, mixed_comp_id);
+    let tip_after_mixed = sync_head(local);
+    let same_task_seal_local = seal(local, mixed_comp_id);
+    let mut same_task_incoming = sync_task_file(local, mixed_comp_id);
     same_task_incoming["completion"]["actor"]["actor_id"] = serde_json::json!("third");
     same_task_incoming["completion"]["completed_at"] =
         serde_json::json!((now + chrono::Duration::seconds(5)).to_rfc3339());
     same_task_incoming["acceptance"] = serde_json::json!(["Same-task incoming criterion"]);
     commit_task_overrides_to_remote(
-        &local,
+        local,
         &tip_after_mixed,
         &[(mixed_comp_id, &same_task_incoming)],
         "Same-task completion + acceptance fast-forward refusal",
     );
-    let same_refused = plain_sync(&local, &["--require-full-apply", "--json"]);
+    let same_refused = plain_sync(local, &["--require-full-apply", "--json"]);
     let same_err = String::from_utf8(same_refused.stderr).unwrap();
     assert!(!same_refused.status.success(), "{same_err}");
     assert!(
@@ -1908,12 +2083,12 @@ fn completed_task_acceptance_chain_catchup_and_mixed_completion_refusals() {
         "same-task mixed refusal must report both completion and acceptance:\n{same_err}"
     );
     let same_cid = conflict_id_from_stderr(&same_err);
-    assert_fast_forward_redisplay(&local, mixed_comp_id);
+    assert_fast_forward_redisplay(local, mixed_comp_id);
     let mut same_reconciled = same_task_incoming.clone();
     same_reconciled["acceptance"] = serde_json::json!(["Same-task reconciled criterion"]);
-    write_conflict_task(&local, &same_cid, mixed_comp_id, &same_reconciled);
+    write_conflict_task(local, &same_cid, mixed_comp_id, &same_reconciled);
     let same_resolved = plain_sync(
-        &local,
+        local,
         &[
             "--require-full-apply",
             "--json",
@@ -1926,77 +2101,419 @@ fn completed_task_acceptance_chain_catchup_and_mixed_completion_refusals() {
         "same-task mixed resolve failed: {}",
         String::from_utf8_lossy(&same_resolved.stderr)
     );
-    assert_eq!(seal(&local, mixed_comp_id), same_task_seal_local);
-    let (same_acc, _) = task_acceptance_and_bindings(&local, mixed_comp_id);
-    assert_eq!(same_acc, vec!["Same-task reconciled criterion"]);
-    assert_eq!(
-        completion(&local, mixed_comp_id)["actor"]["actor_id"],
-        "third"
-    );
-    assert_store_healthy(&local);
-    assert_repeat_sync_is_noop(&local, &["--require-full-apply"]);
+    assert_eq!(seal(local, mixed_comp_id), same_task_seal_local);
+    with_store(local, |read| {
+        let (same_acc, _) = read.completed_acceptance_and_bindings(mixed_comp_id);
+        assert_eq!(same_acc, vec!["Same-task reconciled criterion"]);
+        assert_eq!(read.completion(mixed_comp_id)["actor"]["actor_id"], "third");
+        read.assert_healthy();
+    });
+    assert_repeat_sync_is_noop(local, &["--require-full-apply"]);
+}
 
-    // 4. New-build non-acceptance validation conflict (`kind` change on
-    // `kind_id`) alongside the already-verified acceptance chain on `chain_id`
-    // (`kind_observer` is still at A so it sees verified A->C on `chain_id`
-    // AND unsupported `kind` change on `kind_id`): opening and redisplay must
-    // NOT misattribute `chain_id` or hide `kind_id`!
-    let tip_after_same = sync_head(&local);
-    let mut bad_kind = sync_task_file(&local, kind_id);
-    bad_kind["kind"] = serde_json::json!("bug");
-    commit_task_overrides_to_remote(
-        &local,
-        &tip_after_same,
-        &[(kind_id, &bad_kind)],
-        "Unsupported kind edit after verified acceptance chain",
-    );
-    kind_observer.work(&["update", &kind_ref, "--label", "observer-tag"]);
-    let kind_refused = plain_sync(&kind_observer, &["--require-full-apply", "--json"]);
-    let kind_err = String::from_utf8(kind_refused.stderr).unwrap();
-    assert!(!kind_refused.status.success(), "{kind_err}");
-    assert!(
-        !kind_err.contains(&chain_id.0.to_string())
-            && !kind_err.contains("completed_acceptance_conflict")
-            && kind_err.contains(&kind_id.0.to_string()),
-        "verified acceptance task must not be misattributed on opening:\n{kind_err}"
-    );
-    let kind_redisplay = plain_sync(&kind_observer, &["--require-full-apply", "--json"]);
-    let kind_r_err = String::from_utf8(kind_redisplay.stderr).unwrap();
-    assert!(!kind_redisplay.status.success(), "{kind_r_err}");
-    assert!(
-        !kind_r_err.contains(&chain_id.0.to_string())
-            && !kind_r_err.contains("completed_acceptance_conflict")
-            && kind_r_err.contains(&kind_id.0.to_string()),
-        "redisplay of non-acceptance validation conflict misattributed verified acceptance task:\n{kind_r_err}"
-    );
-
-    // 5. Superseded choice during catch-up (A -> B -> C -> unmarked B):
-    // an unmarked commit reverting `chain_id` from C back to B must be refused
-    // by `revert_observer` (still at A) just as by `laggard` (at C) — never
-    // treating the older A->B marker as authorizing the later unmarked edit.
-    let mut restored_kind = sync_task_file(&local, kind_id);
-    restored_kind["kind"] = serde_json::json!("task");
-    let mut unmarked_revert = sync_task_file(&local, chain_id);
-    unmarked_revert["acceptance"] = serde_json::json!(["Chain criteria B"]);
-    commit_task_overrides_to_remote(
-        &local,
-        &remote_tip(&remote),
-        &[(kind_id, &restored_kind), (chain_id, &unmarked_revert)],
-        "Unmarked revert from C back to previously chosen B",
-    );
-    for (label, observer) in [("at_A", &revert_observer), ("at_C", &laggard)] {
-        let rev_refused = plain_sync(observer, &["--require-full-apply", "--json"]);
-        let rev_err = String::from_utf8(rev_refused.stderr).unwrap();
-        assert!(
-            !rev_refused.status.success(),
-            "{label}: unmarked revert C->B must be refused"
-        );
-        assert!(
-            rev_err.contains(&format!("task={}", chain_id.0))
-                && rev_err.contains("code=completed_acceptance_conflict"),
-            "{label}: expected completed_acceptance_conflict on unmarked revert:\n{rev_err}"
-        );
+#[test]
+fn completed_task_mixed_completion_and_acceptance_refusals_resolve_in_one_pass() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, _remote) = new_hosts(fixture.path());
+    let divergent_ref = local.add_ref("Divergent unrelated task");
+    let mixed_comp_ref = local.add_ref("Mixed completion target");
+    let mixed_acc_ref = local.add_ref("Mixed acceptance bindings target");
+    local.work(&["update", &mixed_acc_ref, "--accept", "Mixed base criterion"]);
+    local.work(&["claim", &mixed_acc_ref]);
+    local.work(&["done", &mixed_acc_ref, "Mixed acc completed"]);
+    publish_seed(&local, &peer, false);
+    for host in [&local, &peer] {
+        start_at_confirmed_head(host);
     }
+    let [mixed_comp_id, mixed_acc_id] = sync_task_ids(
+        &local,
+        [
+            "Mixed completion target",
+            "Mixed acceptance bindings target",
+        ],
+    );
+    let now = chrono::Utc::now();
+
+    verify_divergent_completion_and_acceptance_bindings_resolve_together(
+        fixture.path(),
+        &local,
+        (&mixed_comp_ref, &divergent_ref),
+        (mixed_comp_id, mixed_acc_id),
+        now,
+    );
+    verify_same_task_fast_forward_completion_and_acceptance_resolve_together(
+        &local,
+        mixed_comp_id,
+        now,
+    );
+
+    // Peer catches up across both the divergent mixed completion+bindings
+    // merge and the same-task fast-forward completion+acceptance merge in one
+    // strict CLI sync without re-prompting.
+    let peer_catchup = plain_sync(&peer, &["--require-full-apply", "--json"]);
+    assert!(
+        peer_catchup.status.success(),
+        "peer catch-up across mixed and same-task markers failed: {}",
+        String::from_utf8_lossy(&peer_catchup.stderr)
+    );
+    with_store(&peer, |read| {
+        let (_, peer_mixed_bindings) = read.completed_acceptance_and_bindings(mixed_acc_id);
+        assert_eq!(peer_mixed_bindings.len(), 1);
+        assert_eq!(peer_mixed_bindings[0]["requirement"]["check_kind"], "test");
+        let (peer_same_acc, _) = read.completed_acceptance_and_bindings(mixed_comp_id);
+        assert_eq!(peer_same_acc, vec!["Same-task reconciled criterion"]);
+        assert_eq!(read.completion(mixed_comp_id)["actor"]["actor_id"], "third");
+        read.assert_healthy();
+    });
+}
+
+fn resolve_peer_acceptance_edit_to_b(
+    peer: &Host,
+    completed_a_tip: &str,
+    target_id: engram::WorkId,
+) {
+    let mut peer_b = sync_task_file(peer, target_id);
+    peer_b["acceptance"] = serde_json::json!(["Resolved criteria B"]);
+    commit_task_overrides_to_remote(
+        peer,
+        completed_a_tip,
+        &[(target_id, &peer_b)],
+        "Incoming B edit for peer to resolve",
+    );
+    let refused = plain_sync(peer, &["--require-full-apply", "--no-push", "--json"]);
+    let err = String::from_utf8(refused.stderr).unwrap();
+    assert!(!refused.status.success(), "{err}");
+    let cid = conflict_id_from_stderr(&err);
+    let resolved = plain_sync(
+        peer,
+        &[
+            "--require-full-apply",
+            "--no-push",
+            "--json",
+            "--resolve-conflict",
+            &cid,
+        ],
+    );
+    assert!(
+        resolved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    run_sync(peer, &["--require-full-apply"]);
+}
+
+fn verify_pre_completion_fork_carries_settled_criteria(
+    early_fork: &Host,
+    early_ref: &str,
+    early_id: engram::WorkId,
+    target_id: engram::WorkId,
+) {
+    // `early_fork` (forked while `target_ref` was still Open) exports an
+    // unrelated task and syncs against M1(B), publishing an ordinary clean
+    // merge M_early = (open_A_fork, M1_completed_B) that carries B.
+    early_fork.work(&[
+        "update",
+        early_ref,
+        "--title",
+        "Early fork unrelated update",
+    ]);
+    let early_sync = plain_sync(early_fork, &["--require-full-apply", "--json"]);
+    assert!(
+        early_sync.status.success(),
+        "pre-completion fork syncing peer completion+choice must succeed: {}",
+        String::from_utf8_lossy(&early_sync.stderr)
+    );
+    with_store(early_fork, |read| {
+        assert_eq!(read.title(early_id), "Early fork unrelated update");
+        assert_eq!(
+            read.completed_acceptance_and_bindings(target_id).0,
+            vec!["Resolved criteria B"]
+        );
+    });
+}
+
+fn verify_divergent_title_edit_carries_settled_criteria(
+    local: &Host,
+    completed_a_tip: &str,
+    target_id: engram::WorkId,
+    local_seal: &[u8],
+) {
+    // `local` (at Completed A) edits the same task's title (retaining A) and
+    // strict-syncs against remote M_early(B). Both the pre-completion open
+    // parent of M_early and local's title-only parent leave acceptance
+    // unchanged from their merge bases, so verified B carries forward cleanly.
+    local.git(&["merge", "--ff-only", completed_a_tip]);
+    let task_path = local
+        .data()
+        .join(format!(".engram/tasks/{}.json", target_id.0));
+    let updated_title_json = fs::read_to_string(&task_path).unwrap().replace(
+        "Divergent carry target",
+        "Local title edit on completed task",
+    );
+    fs::write(&task_path, updated_title_json).unwrap();
+    local.commit("Local title edit on completed task");
+    local.receipt("import", &[]);
+    start_at_confirmed_head(local);
+    let local_sync = plain_sync(local, &["--require-full-apply", "--json"]);
+    assert!(
+        local_sync.status.success(),
+        "clean divergent title+verified-acceptance merge over pre-completion fork must succeed: {}",
+        String::from_utf8_lossy(&local_sync.stderr)
+    );
+    with_store(local, |read| {
+        assert_eq!(read.title(target_id), "Local title edit on completed task");
+        assert_eq!(
+            read.completed_acceptance_and_bindings(target_id).0,
+            vec!["Resolved criteria B"]
+        );
+        read.assert_healthy();
+    });
+    assert_eq!(seal(local, target_id), local_seal);
+}
+
+fn verify_laggard_divergent_export_carries_settled_criteria(
+    laggard: &Host,
+    other_ref: &str,
+    other_id: engram::WorkId,
+    target_id: engram::WorkId,
+) {
+    // `laggard` (still at Completed A) exports an unrelated task edit and
+    // strict-syncs against remote's clean merge chain, converging to B without
+    // reopening a conflict.
+    laggard.work(&["update", other_ref, "--title", "Laggard unrelated export Z"]);
+    let laggard_sync = plain_sync(laggard, &["--require-full-apply", "--json"]);
+    assert!(
+        laggard_sync.status.success(),
+        "laggard divergent merge against peer's merged verified choice must succeed: {}",
+        String::from_utf8_lossy(&laggard_sync.stderr)
+    );
+    with_store(laggard, |read| {
+        assert_eq!(read.title(other_id), "Laggard unrelated export Z");
+        assert_eq!(read.title(target_id), "Local title edit on completed task");
+        assert_eq!(
+            read.completed_acceptance_and_bindings(target_id).0,
+            vec!["Resolved criteria B"]
+        );
+        read.assert_healthy();
+    });
+    assert_repeat_sync_is_noop(laggard, &["--require-full-apply"]);
+}
+
+fn verify_separately_resolved_criteria_and_binding_prompt_once_and_settle(
+    fixture_root: &Path,
+    local: &Host,
+    peer: &Host,
+    remote: &Path,
+    target_id: engram::WorkId,
+) -> String {
+    // Advance `peer` and `local` to Completed B (`base_b`), resolve criteria
+    // B -> C on `local` (published to `origin`), and independently resolve
+    // adding a binding on B on `peer` via a second remote (`branch2`).
+    run_sync(peer, &["--require-full-apply"]);
+    run_sync(local, &["--require-full-apply"]);
+    let base_b = remote_tip(remote);
+    let mut doc_c = sync_task_file(local, target_id);
+    doc_c["acceptance"] = serde_json::json!(["Verified criteria C"]);
+    commit_task_overrides_to_remote(
+        local,
+        &base_b,
+        &[(target_id, &doc_c)],
+        "Incoming C edit for verified resolution",
+    );
+    let refused_c = plain_sync(local, &["--require-full-apply", "--no-push", "--json"]);
+    let err_c = String::from_utf8(refused_c.stderr).unwrap();
+    assert!(!refused_c.status.success(), "{err_c}");
+    let cid_c = conflict_id_from_stderr(&err_c);
+    let resolved_c = plain_sync(
+        local,
+        &[
+            "--require-full-apply",
+            "--no-push",
+            "--json",
+            "--resolve-conflict",
+            &cid_c,
+        ],
+    );
+    assert!(
+        resolved_c.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved_c.stderr)
+    );
+    run_sync(local, &["--require-full-apply"]);
+
+    // Syncing `peer` against `origin` shows the Git-merged proposal
+    // (C + binding) through `completed_acceptance_conflict`; accepting the
+    // proposed combination once settles it for both sides.
+    let mut doc_b_bound = sync_task_file(peer, target_id);
+    doc_b_bound["acceptance_bindings"] = serde_json::json!([
+        { "criterion": 1, "requirement": { "check_kind": "test" } }
+    ]);
+    let branch2_remote = fixture_root.join("remote-branch2.git");
+    let clone_status = std::process::Command::new("git")
+        .args([
+            "clone",
+            "--bare",
+            remote.to_str().unwrap(),
+            branch2_remote.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(clone_status.success());
+    peer.git(&["remote", "add", "branch2", branch2_remote.to_str().unwrap()]);
+    commit_task_overrides_to_remote_ref(
+        peer,
+        "branch2",
+        true,
+        &base_b,
+        &[(target_id, &doc_b_bound)],
+        "Incoming binding edit on B for independent resolution",
+    );
+    let refused_bind = plain_sync(peer, &["--remote", "branch2", "--no-push", "--json"]);
+    let err_bind = String::from_utf8(refused_bind.stderr).unwrap();
+    assert!(!refused_bind.status.success(), "{err_bind}");
+    let cid_bind = conflict_id_from_stderr(&err_bind);
+    let resolved_bind = plain_sync(
+        peer,
+        &[
+            "--remote",
+            "branch2",
+            "--no-push",
+            "--json",
+            "--resolve-conflict",
+            &cid_bind,
+        ],
+    );
+    assert!(
+        resolved_bind.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resolved_bind.stderr)
+    );
+    let combined_refused = plain_sync(peer, &["--require-full-apply", "--json"]);
+    let combined_err = String::from_utf8(combined_refused.stderr).unwrap();
+    assert!(
+        !combined_refused.status.success()
+            && combined_err.contains(&format!("task={}", target_id.0))
+            && combined_err.contains("code=completed_acceptance_conflict"),
+        "clean merge of separately resolved criteria and binding must prompt once:\n{combined_err}"
+    );
+    let combined_cid = conflict_id_from_stderr(&combined_err);
+    // The isolated conflict worktree already contains the Git-merged proposal
+    // (criteria C + binding 1); accepting it as-is settles the pair cleanly.
+    let proposed: Value = serde_json::from_slice(
+        &fs::read(
+            peer.checkout()
+                .join(".engram-conflicts")
+                .join(&combined_cid)
+                .join(".engram/tasks")
+                .join(format!("{}.json", target_id.0)),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        proposed["acceptance"],
+        serde_json::json!(["Verified criteria C"])
+    );
+    assert_eq!(
+        proposed["acceptance_bindings"],
+        doc_b_bound["acceptance_bindings"]
+    );
+    let combined_resolved = plain_sync(
+        peer,
+        &[
+            "--require-full-apply",
+            "--json",
+            "--resolve-conflict",
+            &combined_cid,
+        ],
+    );
+    assert!(
+        combined_resolved.status.success(),
+        "accepting Git-merged criteria+binding proposal must succeed: {}",
+        String::from_utf8_lossy(&combined_resolved.stderr)
+    );
+    // Criteria-side host (`local`) receives the settled pair via real CLI
+    // without another prompt, and repeat sync is a no-op on both hosts.
+    let local_received = plain_sync(local, &["--require-full-apply", "--json"]);
+    assert!(
+        local_received.status.success(),
+        "criteria-side host receiving settled pair failed: {}",
+        String::from_utf8_lossy(&local_received.stderr)
+    );
+    for host in [local, peer] {
+        with_store(host, |read| {
+            let (final_acc, final_bind) = read.completed_acceptance_and_bindings(target_id);
+            assert_eq!(final_acc, vec!["Verified criteria C"]);
+            assert_eq!(final_bind.len(), 1);
+            read.assert_healthy();
+        });
+        assert_repeat_sync_is_noop(host, &["--require-full-apply"]);
+    }
+    base_b
+}
+
+fn verify_superseded_choice_after_merge_revert_refused_under_combined_diff(
+    local: &Host,
+    laggard: &Host,
+    remote: &Path,
+    base_b: &str,
+    target_id: engram::WorkId,
+) {
+    // Superseded-choice check under `log.diffMerges=combined`: an earlier
+    // resolution marker matches the final (C + binding) tuple, and a later
+    // two-parent merge reverts it back to `base_b` (matching its second parent
+    // so `log.diffMerges=combined` would hide the diff) before an unmarked
+    // commit re-applies (C + binding). `laggard` (at `base_b`, with
+    // `log.diffMerges=combined`) must traverse `--diff-merges=separate` and
+    // reject the superseded choice.
+    let settled_tip = remote_tip(remote);
+    let settled_doc = sync_task_file(local, target_id);
+    let base_b_tree = String::from_utf8(data_worktree::git(
+        local.checkout(),
+        &["rev-parse", &format!("{base_b}^{{tree}}")],
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    let merge_revert_tip = String::from_utf8(data_worktree::git(
+        local.checkout(),
+        &identity(&[
+            "commit-tree",
+            &base_b_tree,
+            "-p",
+            &settled_tip,
+            "-p",
+            base_b,
+            "-m",
+            "Unmarked merge revert back to base_b after settled C+binding",
+        ]),
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    local.git(&[
+        "push",
+        "origin",
+        &format!("{merge_revert_tip}:refs/heads/engram-data"),
+    ]);
+    commit_task_overrides_to_remote(
+        local,
+        &merge_revert_tip,
+        &[(target_id, &settled_doc)],
+        "Unmarked re-apply of C+binding after merge revert",
+    );
+    laggard.git(&["config", "log.diffMerges", "combined"]);
+    let sup_sync = plain_sync(laggard, &["--require-full-apply", "--json"]);
+    let sup_err = String::from_utf8(sup_sync.stderr).unwrap();
+    assert!(
+        !sup_sync.status.success(),
+        "superseded resolution followed by unmarked revert+reapply must be refused even under log.diffMerges=combined"
+    );
+    assert!(
+        sup_err.contains(&format!("task={}", target_id.0))
+            && sup_err.contains("code=completed_acceptance_conflict"),
+        "expected completed_acceptance_conflict for superseded choice:\n{sup_err}"
+    );
 }
 
 #[test]
@@ -2042,360 +2559,31 @@ fn completed_task_acceptance_divergent_carry_forward() {
     );
     let local_seal = seal(&local, target_id);
 
-    // 1. Peer explicitly resolves incoming A -> B and publishes marker M1.
-    let mut peer_b = sync_task_file(&peer, target_id);
-    peer_b["acceptance"] = serde_json::json!(["Resolved criteria B"]);
-    commit_task_overrides_to_remote(
-        &peer,
-        &completed_a_tip,
-        &[(target_id, &peer_b)],
-        "Incoming B edit for peer to resolve",
-    );
-    let refused = plain_sync(&peer, &["--require-full-apply", "--no-push", "--json"]);
-    let err = String::from_utf8(refused.stderr).unwrap();
-    assert!(!refused.status.success(), "{err}");
-    let cid = conflict_id_from_stderr(&err);
-    let resolved = plain_sync(
-        &peer,
-        &[
-            "--require-full-apply",
-            "--no-push",
-            "--json",
-            "--resolve-conflict",
-            &cid,
-        ],
-    );
-    assert!(
-        resolved.status.success(),
-        "{}",
-        String::from_utf8_lossy(&resolved.stderr)
-    );
-    run_sync(&peer, &["--require-full-apply"]);
-
-    // 2. `early_fork` (forked while `target_ref` was still Open) exports an
-    // unrelated task and syncs against M1(B), publishing an ordinary clean
-    // merge M_early = (open_A_fork, M1_completed_B) that carries B.
-    early_fork.work(&[
-        "update",
+    resolve_peer_acceptance_edit_to_b(&peer, &completed_a_tip, target_id);
+    verify_pre_completion_fork_carries_settled_criteria(
+        &early_fork,
         &early_ref,
-        "--title",
-        "Early fork unrelated update",
-    ]);
-    let early_sync = plain_sync(&early_fork, &["--require-full-apply", "--json"]);
-    assert!(
-        early_sync.status.success(),
-        "pre-completion fork syncing peer completion+choice must succeed: {}",
-        String::from_utf8_lossy(&early_sync.stderr)
+        early_id,
+        target_id,
     );
-    assert_eq!(early_fork.title(early_id), "Early fork unrelated update");
-    assert_eq!(
-        task_acceptance_and_bindings(&early_fork, target_id).0,
-        vec!["Resolved criteria B"]
-    );
-
-    // 3. `local` (at Completed A) edits the same task's title (retaining A)
-    // and strict-syncs against remote M_early(B). Both the pre-completion
-    // open parent of M_early and local's title-only parent leave acceptance
-    // unchanged from their merge bases, so verified B carries forward cleanly.
-    local.git(&["merge", "--ff-only", &completed_a_tip]);
-    let task_path = local
-        .data()
-        .join(format!(".engram/tasks/{}.json", target_id.0));
-    let updated_title_json = fs::read_to_string(&task_path).unwrap().replace(
-        "Divergent carry target",
-        "Local title edit on completed task",
-    );
-    fs::write(&task_path, updated_title_json).unwrap();
-    local.commit("Local title edit on completed task");
-    local.receipt("import", &[]);
-    start_at_confirmed_head(&local);
-    let local_sync = plain_sync(&local, &["--require-full-apply", "--json"]);
-    assert!(
-        local_sync.status.success(),
-        "clean divergent title+verified-acceptance merge over pre-completion fork must succeed: {}",
-        String::from_utf8_lossy(&local_sync.stderr)
-    );
-    assert_eq!(local.title(target_id), "Local title edit on completed task");
-    assert_eq!(
-        task_acceptance_and_bindings(&local, target_id).0,
-        vec!["Resolved criteria B"]
-    );
-    assert_eq!(seal(&local, target_id), local_seal);
-    assert_store_healthy(&local);
-
-    // 4. `laggard` (still at Completed A) exports an unrelated task edit and
-    // strict-syncs against remote's clean merge chain, converging to B without
-    // reopening a conflict.
-    laggard.work(&[
-        "update",
-        &other_ref,
-        "--title",
-        "Laggard unrelated export Z",
-    ]);
-    let laggard_sync = plain_sync(&laggard, &["--require-full-apply", "--json"]);
-    assert!(
-        laggard_sync.status.success(),
-        "laggard divergent merge against peer's merged verified choice must succeed: {}",
-        String::from_utf8_lossy(&laggard_sync.stderr)
-    );
-    assert_eq!(laggard.title(other_id), "Laggard unrelated export Z");
-    assert_eq!(
-        laggard.title(target_id),
-        "Local title edit on completed task"
-    );
-    assert_eq!(
-        task_acceptance_and_bindings(&laggard, target_id).0,
-        vec!["Resolved criteria B"]
-    );
-    assert_store_healthy(&laggard);
-    assert_repeat_sync_is_noop(&laggard, &["--require-full-apply"]);
-
-    // 5. Negative carry-forward: advance `peer` to Completed B (`base_b`),
-    // publish a verified choice M_bc (B -> C) via `local`, and publish an
-    // unmarked merge M_bad = (M_bc, q) whose losing parent `q` (off `base_b`)
-    // also modified acceptance (B -> D). `peer` must refuse M_bad because `q`
-    // does not match its merge base `base_b`.
-    run_sync(&peer, &["--require-full-apply"]);
-    run_sync(&local, &["--require-full-apply"]);
-    let base_b = remote_tip(&remote);
-    let mut doc_c = sync_task_file(&local, target_id);
-    doc_c["acceptance"] = serde_json::json!(["Verified criteria C"]);
-    commit_task_overrides_to_remote(
+    verify_divergent_title_edit_carries_settled_criteria(
         &local,
-        &base_b,
-        &[(target_id, &doc_c)],
-        "Incoming C edit for verified resolution",
+        &completed_a_tip,
+        target_id,
+        &local_seal,
     );
-    let refused_c = plain_sync(&local, &["--require-full-apply", "--no-push", "--json"]);
-    let err_c = String::from_utf8(refused_c.stderr).unwrap();
-    assert!(!refused_c.status.success(), "{err_c}");
-    let cid_c = conflict_id_from_stderr(&err_c);
-    let resolved_c = plain_sync(
+    verify_laggard_divergent_export_carries_settled_criteria(
+        &laggard, &other_ref, other_id, target_id,
+    );
+    let base_b = verify_separately_resolved_criteria_and_binding_prompt_once_and_settle(
+        fixture.path(),
         &local,
-        &[
-            "--require-full-apply",
-            "--no-push",
-            "--json",
-            "--resolve-conflict",
-            &cid_c,
-        ],
-    );
-    assert!(
-        resolved_c.status.success(),
-        "{}",
-        String::from_utf8_lossy(&resolved_c.stderr)
-    );
-    run_sync(&local, &["--require-full-apply"]);
-
-    // 6. Disputed combined pair (two independent resolutions on the same
-    // completed task: `local` resolved criteria B -> C on `origin`; `peer`
-    // independently resolves adding a binding on B via a second remote).
-    // Syncing `peer` against `origin` shows the Git-merged proposal
-    // (C + binding) through `completed_acceptance_conflict`; accepting the
-    // proposed combination once settles it for both sides.
-    let mut doc_b_bound = sync_task_file(&peer, target_id);
-    doc_b_bound["acceptance_bindings"] = serde_json::json!([
-        { "criterion": 1, "requirement": { "check_kind": "test" } }
-    ]);
-    let branch2_remote = fixture.path().join("remote-branch2.git");
-    let clone_status = std::process::Command::new("git")
-        .args([
-            "clone",
-            "--bare",
-            remote.to_str().unwrap(),
-            branch2_remote.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
-    assert!(clone_status.success());
-    peer.git(&["remote", "add", "branch2", branch2_remote.to_str().unwrap()]);
-    let peer_bind_tip = {
-        let tmp_idx = peer.checkout().join(".git/engram-bind-branch2.idx");
-        let run_idx = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .current_dir(peer.checkout())
-                .env("GIT_INDEX_FILE", &tmp_idx)
-                .args(identity(args))
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {args:?} failed");
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
-        run_idx(&["read-tree", &base_b]);
-        let mut bytes = serde_json::to_vec_pretty(&doc_b_bound).unwrap();
-        bytes.push(b'\n');
-        let mut hash = std::process::Command::new("git")
-            .current_dir(peer.checkout())
-            .args(identity(&["hash-object", "-w", "--stdin"]))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        {
-            use std::io::Write as _;
-            hash.stdin.take().unwrap().write_all(&bytes).unwrap();
-        }
-        let oid = String::from_utf8(hash.wait_with_output().unwrap().stdout)
-            .unwrap()
-            .trim()
-            .to_owned();
-        run_idx(&[
-            "update-index",
-            "--cacheinfo",
-            &format!("100644,{oid},.engram/tasks/{}.json", target_id.0),
-        ]);
-        let tree = run_idx(&["write-tree"]);
-        let _ = fs::remove_file(&tmp_idx);
-        String::from_utf8(data_worktree::git(
-            peer.checkout(),
-            &identity(&[
-                "commit-tree",
-                &tree,
-                "-p",
-                &base_b,
-                "-m",
-                "Incoming binding edit on B for independent resolution",
-            ]),
-        ))
-        .unwrap()
-        .trim()
-        .to_owned()
-    };
-    peer.git(&[
-        "push",
-        "--force",
-        "branch2",
-        &format!("{peer_bind_tip}:refs/heads/engram-data"),
-    ]);
-    let refused_bind = plain_sync(&peer, &["--remote", "branch2", "--no-push", "--json"]);
-    let err_bind = String::from_utf8(refused_bind.stderr).unwrap();
-    assert!(!refused_bind.status.success(), "{err_bind}");
-    let cid_bind = conflict_id_from_stderr(&err_bind);
-    let resolved_bind = plain_sync(
         &peer,
-        &[
-            "--remote",
-            "branch2",
-            "--no-push",
-            "--json",
-            "--resolve-conflict",
-            &cid_bind,
-        ],
+        &remote,
+        target_id,
     );
-    assert!(
-        resolved_bind.status.success(),
-        "{}",
-        String::from_utf8_lossy(&resolved_bind.stderr)
-    );
-    let combined_refused = plain_sync(&peer, &["--require-full-apply", "--json"]);
-    let combined_err = String::from_utf8(combined_refused.stderr).unwrap();
-    assert!(
-        !combined_refused.status.success()
-            && combined_err.contains(&format!("task={}", target_id.0))
-            && combined_err.contains("code=completed_acceptance_conflict"),
-        "clean merge of separately resolved criteria and binding must prompt once:\n{combined_err}"
-    );
-    let combined_cid = conflict_id_from_stderr(&combined_err);
-    // The isolated conflict worktree already contains the Git-merged proposal
-    // (criteria C + binding 1); accepting it as-is settles the pair cleanly.
-    let proposed: Value = serde_json::from_slice(
-        &fs::read(
-            peer.checkout()
-                .join(".engram-conflicts")
-                .join(&combined_cid)
-                .join(".engram/tasks")
-                .join(format!("{}.json", target_id.0)),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        proposed["acceptance"],
-        serde_json::json!(["Verified criteria C"])
-    );
-    assert_eq!(
-        proposed["acceptance_bindings"],
-        doc_b_bound["acceptance_bindings"]
-    );
-    let combined_resolved = plain_sync(
-        &peer,
-        &[
-            "--require-full-apply",
-            "--json",
-            "--resolve-conflict",
-            &combined_cid,
-        ],
-    );
-    assert!(
-        combined_resolved.status.success(),
-        "accepting Git-merged criteria+binding proposal must succeed: {}",
-        String::from_utf8_lossy(&combined_resolved.stderr)
-    );
-    // Criteria-side host (`local`) receives the settled pair without another
-    // prompt, and repeat sync is a no-op.
-    run_sync(&local, &["--require-full-apply"]);
-    let (final_acc, final_bind) = task_acceptance_and_bindings(&local, target_id);
-    assert_eq!(final_acc, vec!["Verified criteria C"]);
-    assert_eq!(final_bind.len(), 1);
-    assert_store_healthy(&local);
-    assert_store_healthy(&peer);
-    assert_repeat_sync_is_noop(&local, &["--require-full-apply"]);
-    assert_repeat_sync_is_noop(&peer, &["--require-full-apply"]);
-
-    // 7. Superseded-choice check under `log.diffMerges=combined`: an earlier
-    // resolution marker matches the final (C + binding) tuple, and a later
-    // two-parent merge reverts it back to `base_b` (matching its second
-    // parent so `log.diffMerges=combined` would hide the diff) before an
-    // unmarked commit re-applies (C + binding). `laggard` (at `base_b`, with
-    // `log.diffMerges=combined`) must traverse `--diff-merges=separate` and
-    // reject the superseded choice.
-    let settled_tip = remote_tip(&remote);
-    let settled_doc = sync_task_file(&local, target_id);
-    let base_b_tree = String::from_utf8(data_worktree::git(
-        local.checkout(),
-        &["rev-parse", &format!("{base_b}^{{tree}}")],
-    ))
-    .unwrap()
-    .trim()
-    .to_owned();
-    let merge_revert_tip = String::from_utf8(data_worktree::git(
-        local.checkout(),
-        &identity(&[
-            "commit-tree",
-            &base_b_tree,
-            "-p",
-            &settled_tip,
-            "-p",
-            &base_b,
-            "-m",
-            "Unmarked merge revert back to base_b after settled C+binding",
-        ]),
-    ))
-    .unwrap()
-    .trim()
-    .to_owned();
-    local.git(&[
-        "push",
-        "origin",
-        &format!("{merge_revert_tip}:refs/heads/engram-data"),
-    ]);
-    commit_task_overrides_to_remote(
-        &local,
-        &merge_revert_tip,
-        &[(target_id, &settled_doc)],
-        "Unmarked re-apply of C+binding after merge revert",
-    );
-    laggard.git(&["config", "log.diffMerges", "combined"]);
-    let sup_sync = plain_sync(&laggard, &["--require-full-apply", "--json"]);
-    let sup_err = String::from_utf8(sup_sync.stderr).unwrap();
-    assert!(
-        !sup_sync.status.success(),
-        "superseded resolution followed by unmarked revert+reapply must be refused even under log.diffMerges=combined"
-    );
-    assert!(
-        sup_err.contains(&format!("task={}", target_id.0))
-            && sup_err.contains("code=completed_acceptance_conflict"),
-        "expected completed_acceptance_conflict for superseded choice:\n{sup_err}"
+    verify_superseded_choice_after_merge_revert_refused_under_combined_diff(
+        &local, &laggard, &remote, &base_b, target_id,
     );
 }
 
@@ -2490,12 +2678,282 @@ fn peer_reopen_with_acceptance_edit_under_text_conflict_not_blocked_by_acceptanc
         "keeping local completion with peer acceptance B must succeed: {}",
         String::from_utf8_lossy(&resolved.stderr)
     );
-    assert_eq!(
-        task_acceptance_and_bindings(&local, task_id).0,
-        vec!["Peer revised criteria B"]
-    );
+    with_store(&local, |read| {
+        assert_eq!(
+            read.completed_acceptance_and_bindings(task_id).0,
+            vec!["Peer revised criteria B"]
+        );
+        read.assert_healthy();
+    });
     assert_eq!(seal(&local, task_id), local_seal);
-    assert_store_healthy(&local);
+}
+
+fn verify_text_conflict_beside_clean_merged_acceptance_choices(
+    snapshot: &test_support::DirSnapshot,
+    x_id: engram::WorkId,
+    y_id: engram::WorkId,
+    z_id: engram::WorkId,
+) {
+    for (index, (label, chosen_y)) in [
+        ("peer_Y", "Peer Y criteria B"),
+        ("reconciled_Y", "Reconciled Y criteria C"),
+        ("local_Y", "Base Y criteria A"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run_dir = test_support::temp_home().unwrap();
+        let (local, peer, remote) = restore_hosts(run_dir.path(), snapshot);
+        let peer_at_b = Host::at(run_dir.path(), "peer_at_b");
+        data_worktree::relink(peer_at_b.checkout());
+        peer_at_b.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
+        let local_seal = seal(&local, y_id);
+
+        // Open the Git text conflict on X; on the first iteration also verify
+        // full comparison-dir output, default metadata-only redisplay, and
+        // fresh comparison-dir redisplay (the pre-resolution snapshot is
+        // identical across all three choices).
+        let cid = if index == 0 {
+            let cmp_dir = run_dir.path().join("cmp");
+            let opened = plain_sync(
+                &local,
+                &["--json", "--comparison-dir", cmp_dir.to_str().unwrap()],
+            );
+            let open_err = String::from_utf8(opened.stderr).unwrap();
+            assert!(!opened.status.success(), "{label}: {open_err}");
+            let cid = conflict_id_from_stderr(&open_err);
+            assert!(
+                open_err.contains(&format!("edit=.engram/tasks/{}.json", x_id.0))
+                    && open_err.contains(&format!("task={}", y_id.0))
+                    && open_err.contains("code=completed_acceptance_conflict")
+                    && open_err.contains("field=acceptance"),
+                "{label}: expected both text conflict X and typed acceptance refusal Y in stderr:\n{open_err}"
+            );
+            let default_redisplay = plain_sync(&local, &["--json"]);
+            let default_err = String::from_utf8(default_redisplay.stderr).unwrap();
+            assert!(
+                !default_redisplay.status.success()
+                    && default_err.contains(&format!("edit=.engram/tasks/{}.json", x_id.0))
+                    && default_err.contains("git_task_conflicts=[")
+                    && default_err.contains(&format!("\"task\":\"{}\"", x_id.0))
+                    && default_err.contains(&format!("\"task\":\"{}\"", y_id.0))
+                    && default_err.contains(&format!("task={}", y_id.0))
+                    && default_err.contains("code=completed_acceptance_conflict"),
+                "{label}: default stderr must preserve X and Y git_task_conflicts alongside typed refusal:\n{default_err}"
+            );
+            let rows: Vec<Value> =
+                serde_json::from_slice(&fs::read(cmp_dir.join("git_task_conflicts.json")).unwrap())
+                    .unwrap();
+            assert!(
+                rows.iter().any(|r| r["task"] == x_id.0.to_string()),
+                "{label}: comparison must include Git-conflicted X: {rows:?}"
+            );
+            let y_row = rows
+                .iter()
+                .find(|r| r["task"] == y_id.0.to_string())
+                .expect("comparison must include clean-merged acceptance refusal Y");
+            assert_eq!(y_row["reason"], "completed_acceptance_conflict");
+            assert_eq!(y_row["field"], "acceptance");
+
+            let cmp_dir2 = run_dir.path().join("cmp2");
+            let redisplay = plain_sync(
+                &local,
+                &["--json", "--comparison-dir", cmp_dir2.to_str().unwrap()],
+            );
+            assert!(!redisplay.status.success());
+            let rows2: Vec<Value> = serde_json::from_slice(
+                &fs::read(cmp_dir2.join("git_task_conflicts.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                rows2.iter().any(|r| r["task"] == x_id.0.to_string())
+                    && rows2.iter().any(|r| {
+                        r["task"] == y_id.0.to_string()
+                            && r["reason"] == "completed_acceptance_conflict"
+                            && r["field"] == "acceptance"
+                    }),
+                "{label}: redisplay must preserve X and typed Y row: {rows2:?}"
+            );
+            cid
+        } else {
+            let opened = plain_sync(&local, &["--json"]);
+            let open_err = String::from_utf8(opened.stderr).unwrap();
+            assert!(!opened.status.success(), "{label}: {open_err}");
+            conflict_id_from_stderr(&open_err)
+        };
+
+        // Resolve X's text conflict and set Y to the chosen acceptance.
+        fs::write(
+            local
+                .checkout()
+                .join(".engram-conflicts")
+                .join(&cid)
+                .join(".engram/project.json"),
+            sync_file(&local, ".engram/project.json"),
+        )
+        .unwrap();
+        let mut resolved_x = sync_task_file(&local, x_id);
+        resolved_x["title"] = serde_json::json!("Resolved X title");
+        write_conflict_task(&local, &cid, x_id, &resolved_x);
+        let mut resolved_y = sync_task_file(&local, y_id);
+        resolved_y["acceptance"] = serde_json::json!([chosen_y]);
+        write_conflict_task(&local, &cid, y_id, &resolved_y);
+
+        // On the local_Y run, first verify that tampering with unrelated
+        // completed task Z's acceptance in the conflict editor is refused
+        // before publishing specifically because Z lacks a verified acceptance
+        // choice.
+        if label == "local_Y" {
+            let orig_z = sync_task_file(&local, z_id);
+            let mut bad_z = orig_z.clone();
+            bad_z["acceptance"] = serde_json::json!(["Tampered Z criteria"]);
+            write_conflict_task(&local, &cid, z_id, &bad_z);
+            let bad = plain_sync(&local, &["--json", "--resolve-conflict", &cid]);
+            let bad_err = String::from_utf8(bad.stderr).unwrap();
+            assert!(
+                !bad.status.success(),
+                "tampering with unrelated completed task Z must be refused"
+            );
+            assert!(
+                bad_err.contains(&z_id.0.to_string())
+                    && bad_err.contains("stage=resolution_import_admission")
+                    && bad_err.contains("code=completed_acceptance_conflict")
+                    && bad_err.contains("field=acceptance"),
+                "expected writer admission refusal naming Z and completed_acceptance_conflict on acceptance:\n{bad_err}"
+            );
+            write_conflict_task(&local, &cid, z_id, &orig_z);
+        }
+
+        let resolved = plain_sync(&local, &["--json", "--resolve-conflict", &cid]);
+        assert!(
+            resolved.status.success(),
+            "{label}: resolve must succeed: {}",
+            String::from_utf8_lossy(&resolved.stderr)
+        );
+        with_store(&local, |read| {
+            assert_eq!(read.title(x_id), "Resolved X title");
+            assert_eq!(
+                read.completed_acceptance_and_bindings(y_id).0,
+                vec![chosen_y]
+            );
+            read.assert_healthy();
+        });
+        assert_eq!(seal(&local, y_id), local_seal);
+
+        // Verify the published merge commit carries Engram-Acceptance-Choices-v1
+        // for Y, and that a peer (enrolled at base OR at incoming_parent B)
+        // imports the result cleanly.
+        let tip = remote_tip(&remote);
+        let msg = String::from_utf8(data_worktree::git(
+            local.checkout(),
+            &["show", "-s", "--format=%B", &tip],
+        ))
+        .unwrap();
+        assert!(
+            msg.contains("Engram-Acceptance-Choices-v1:") && msg.contains(&y_id.0.to_string()),
+            "{label}: expected acceptance marker for Y in commit message:\n{msg}"
+        );
+        for receiver in [&peer, &peer_at_b] {
+            run_sync(receiver, &["--require-full-apply"]);
+            with_store(receiver, |read| {
+                assert_eq!(read.title(x_id), "Resolved X title");
+                assert_eq!(
+                    read.completed_acceptance_and_bindings(y_id).0,
+                    vec![chosen_y]
+                );
+                read.assert_healthy();
+            });
+            assert_repeat_sync_is_noop(receiver, &["--require-full-apply"]);
+        }
+    }
+}
+
+fn verify_text_conflict_beside_clean_merged_dual_completion_and_acceptance(
+    snapshot: &test_support::DirSnapshot,
+    base_tip: &str,
+    x_id: engram::WorkId,
+    y_id: engram::WorkId,
+) {
+    // Git text conflict on X alongside a clean-merged incoming replacement of
+    // BOTH completion identity AND acceptance on completed Y: Y must be
+    // classified at opening (`completed_task_conflict` / `completion,acceptance`),
+    // receive conflict markers, and resolve cleanly with BOTH completion and
+    // acceptance markers when choosing incoming or reconciled Y.
+    let run_dir = test_support::temp_home().unwrap();
+    let (local, peer, remote) = restore_hosts(run_dir.path(), snapshot);
+    // Reset the restored temp bare remote back to `base_tip` so this
+    // independent scenario pushes cleanly from `base_tip`.
+    data_worktree::git(&remote, &["update-ref", "refs/heads/engram-data", base_tip]);
+    let mut peer_x = sync_task_file(&peer, x_id);
+    peer_x["title"] = serde_json::json!("Peer dual-text X title");
+    let mut peer_y = sync_task_file(&peer, y_id);
+    peer_y["completion"]["actor"]["actor_id"] = serde_json::json!("peer/recomplete-y");
+    peer_y["acceptance"] = serde_json::json!(["Peer Y criteria B2"]);
+    commit_task_overrides_to_remote(
+        &peer,
+        base_tip,
+        &[(x_id, &peer_x), (y_id, &peer_y)],
+        "Peer edits X title and replaces completed Y identity+acceptance",
+    );
+
+    let opened = plain_sync(&local, &["--json"]);
+    let open_err = String::from_utf8(opened.stderr).unwrap();
+    assert!(!opened.status.success(), "{open_err}");
+    let cid = conflict_id_from_stderr(&open_err);
+    assert!(
+        open_err.contains(&format!("edit=.engram/tasks/{}.json", x_id.0))
+            && open_err.contains(&format!("task={}", y_id.0))
+            && open_err.contains("code=unsupported_fields,completed_acceptance_conflict")
+            && open_err.contains("field=completion,acceptance"),
+        "expected text conflict X plus dual completion+acceptance classification for Y:\n{open_err}"
+    );
+    // Y's materialized conflict file must carry completion conflict markers.
+    let y_conflict_text = fs::read_to_string(local.checkout().join(format!(
+        ".engram-conflicts/{cid}/.engram/tasks/{}.json",
+        y_id.0
+    )))
+    .unwrap();
+    assert!(
+        y_conflict_text.contains("<<<<<<< local") && y_conflict_text.contains(">>>>>>> incoming"),
+        "expected completion conflict markers in Y:\n{y_conflict_text}"
+    );
+
+    let mut resolved_x = sync_task_file(&local, x_id);
+    resolved_x["title"] = serde_json::json!("Resolved dual-text X title");
+    write_conflict_task(&local, &cid, x_id, &resolved_x);
+    let mut reconciled_y = peer_y.clone();
+    reconciled_y["acceptance"] = serde_json::json!(["Reconciled dual-text Y criteria C2"]);
+    write_conflict_task(&local, &cid, y_id, &reconciled_y);
+
+    let resolved = plain_sync(&local, &["--json", "--resolve-conflict", &cid]);
+    assert!(
+        resolved.status.success(),
+        "resolving X + incoming completion + reconciled acceptance on Y must succeed: {}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let tip = remote_tip(&remote);
+    let msg = String::from_utf8(data_worktree::git(
+        local.checkout(),
+        &["show", "-s", "--format=%B", &tip],
+    ))
+    .unwrap();
+    assert!(
+        msg.contains("Engram-Completion-Refusal-v1:")
+            && msg.contains("Engram-Acceptance-Choices-v1:")
+            && msg.contains(&y_id.0.to_string()),
+        "expected both Engram-Completion-Refusal-v1 and Engram-Acceptance-Choices-v1 for Y:\n{msg}"
+    );
+    run_sync(&peer, &["--require-full-apply"]);
+    for host in [&local, &peer] {
+        with_store(host, |read| {
+            assert_eq!(read.title(x_id), "Resolved dual-text X title");
+            assert_eq!(
+                read.completed_acceptance_and_bindings(y_id).0,
+                vec!["Reconciled dual-text Y criteria C2"]
+            );
+            read.assert_healthy();
+        });
+    }
 }
 
 #[test]
@@ -2551,252 +3009,10 @@ fn git_text_conflict_alongside_clean_merged_completed_acceptance_conflict() {
     local.work(&["update", &text_ref, "--title", "Local title on X"]);
     let snapshot = test_support::DirSnapshot::capture(fixture.path());
 
-    for (label, chosen_y) in [
-        ("peer_Y", "Peer Y criteria B"),
-        ("reconciled_Y", "Reconciled Y criteria C"),
-        ("local_Y", "Base Y criteria A"),
-    ] {
-        let run_dir = test_support::temp_home().unwrap();
-        let (local, peer, remote) = restore_hosts(run_dir.path(), &snapshot);
-        let peer_at_b = Host::at(run_dir.path(), "peer_at_b");
-        data_worktree::relink(peer_at_b.checkout());
-        peer_at_b.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
-        let local_seal = seal(&local, y_id);
-
-        // Open the Git text conflict on X; Y must be preserved as a typed
-        // completed_acceptance_conflict in stderr AND in comparison JSON
-        // across both opening and redisplay.
-        let cmp_dir = run_dir.path().join("cmp");
-        let opened = plain_sync(
-            &local,
-            &["--json", "--comparison-dir", cmp_dir.to_str().unwrap()],
-        );
-        let open_err = String::from_utf8(opened.stderr).unwrap();
-        assert!(!opened.status.success(), "{label}: {open_err}");
-        let cid = conflict_id_from_stderr(&open_err);
-        assert!(
-            open_err.contains(&format!("edit=.engram/tasks/{}.json", x_id.0))
-                && open_err.contains(&format!("task={}", y_id.0))
-                && open_err.contains("code=completed_acceptance_conflict")
-                && open_err.contains("field=acceptance"),
-            "{label}: expected both text conflict X and typed acceptance refusal Y in stderr:\n{open_err}"
-        );
-        // Default output without --comparison-dir must also preserve
-        // metadata-only git_task_conflicts rows for both X and Y.
-        let default_redisplay = plain_sync(&local, &["--json"]);
-        let default_err = String::from_utf8(default_redisplay.stderr).unwrap();
-        assert!(
-            !default_redisplay.status.success()
-                && default_err.contains(&format!("edit=.engram/tasks/{}.json", x_id.0))
-                && default_err.contains("git_task_conflicts=[")
-                && default_err.contains(&format!("\"task\":\"{}\"", x_id.0))
-                && default_err.contains(&format!("\"task\":\"{}\"", y_id.0))
-                && default_err.contains(&format!("task={}", y_id.0))
-                && default_err.contains("code=completed_acceptance_conflict"),
-            "{label}: default stderr must preserve X and Y git_task_conflicts alongside typed refusal:\n{default_err}"
-        );
-        let rows: Vec<Value> =
-            serde_json::from_slice(&fs::read(cmp_dir.join("git_task_conflicts.json")).unwrap())
-                .unwrap();
-        assert!(
-            rows.iter().any(|r| r["task"] == x_id.0.to_string()),
-            "{label}: comparison must include Git-conflicted X: {rows:?}"
-        );
-        let y_row = rows
-            .iter()
-            .find(|r| r["task"] == y_id.0.to_string())
-            .expect("comparison must include clean-merged acceptance refusal Y");
-        assert_eq!(y_row["reason"], "completed_acceptance_conflict");
-        assert_eq!(y_row["field"], "acceptance");
-
-        // Redisplay into a fresh comparison directory preserves both X and Y.
-        let cmp_dir2 = run_dir.path().join("cmp2");
-        let redisplay = plain_sync(
-            &local,
-            &["--json", "--comparison-dir", cmp_dir2.to_str().unwrap()],
-        );
-        assert!(!redisplay.status.success());
-        let rows2: Vec<Value> =
-            serde_json::from_slice(&fs::read(cmp_dir2.join("git_task_conflicts.json")).unwrap())
-                .unwrap();
-        assert!(
-            rows2.iter().any(|r| r["task"] == x_id.0.to_string())
-                && rows2.iter().any(|r| {
-                    r["task"] == y_id.0.to_string()
-                        && r["reason"] == "completed_acceptance_conflict"
-                        && r["field"] == "acceptance"
-                }),
-            "{label}: redisplay must preserve X and typed Y row: {rows2:?}"
-        );
-
-        // Resolve X's text conflict and set Y to the chosen acceptance.
-        fs::write(
-            local
-                .checkout()
-                .join(".engram-conflicts")
-                .join(&cid)
-                .join(".engram/project.json"),
-            sync_file(&local, ".engram/project.json"),
-        )
-        .unwrap();
-        let mut resolved_x = sync_task_file(&local, x_id);
-        resolved_x["title"] = serde_json::json!("Resolved X title");
-        write_conflict_task(&local, &cid, x_id, &resolved_x);
-        let mut resolved_y = sync_task_file(&local, y_id);
-        resolved_y["acceptance"] = serde_json::json!([chosen_y]);
-        write_conflict_task(&local, &cid, y_id, &resolved_y);
-
-        // On the local_Y run, first verify that tampering with unrelated
-        // completed task Z's acceptance in the conflict editor is refused
-        // before publishing specifically because Z lacks a verified acceptance
-        // choice.
-        if label == "local_Y" {
-            let orig_z = sync_task_file(&local, z_id);
-            let mut bad_z = orig_z.clone();
-            bad_z["acceptance"] = serde_json::json!(["Tampered Z criteria"]);
-            write_conflict_task(&local, &cid, z_id, &bad_z);
-            let bad = plain_sync(&local, &["--json", "--resolve-conflict", &cid]);
-            let bad_err = String::from_utf8(bad.stderr).unwrap();
-            assert!(
-                !bad.status.success(),
-                "tampering with unrelated completed task Z must be refused"
-            );
-            assert!(
-                bad_err.contains(&z_id.0.to_string())
-                    && bad_err.contains("stage=resolution_import_admission")
-                    && bad_err.contains("code=completed_acceptance_conflict")
-                    && bad_err.contains("field=acceptance"),
-                "expected writer admission refusal naming Z and completed_acceptance_conflict on acceptance:\n{bad_err}"
-            );
-            write_conflict_task(&local, &cid, z_id, &orig_z);
-        }
-
-        let resolved = plain_sync(&local, &["--json", "--resolve-conflict", &cid]);
-        assert!(
-            resolved.status.success(),
-            "{label}: resolve must succeed: {}",
-            String::from_utf8_lossy(&resolved.stderr)
-        );
-        assert_eq!(local.title(x_id), "Resolved X title");
-        assert_eq!(task_acceptance_and_bindings(&local, y_id).0, vec![chosen_y]);
-        assert_eq!(seal(&local, y_id), local_seal);
-        assert_store_healthy(&local);
-
-        // Verify the published merge commit carries Engram-Acceptance-Choices-v1
-        // for Y, and that a peer (enrolled at base OR at incoming_parent B)
-        // imports the result cleanly.
-        let tip = remote_tip(&remote);
-        let msg = String::from_utf8(data_worktree::git(
-            local.checkout(),
-            &["show", "-s", "--format=%B", &tip],
-        ))
-        .unwrap();
-        assert!(
-            msg.contains("Engram-Acceptance-Choices-v1:") && msg.contains(&y_id.0.to_string()),
-            "{label}: expected acceptance marker for Y in commit message:\n{msg}"
-        );
-        for receiver in [&peer, &peer_at_b] {
-            run_sync(receiver, &["--require-full-apply"]);
-            assert_eq!(receiver.title(x_id), "Resolved X title");
-            assert_eq!(
-                task_acceptance_and_bindings(receiver, y_id).0,
-                vec![chosen_y]
-            );
-            assert_store_healthy(receiver);
-            assert_repeat_sync_is_noop(receiver, &["--require-full-apply"]);
-        }
-    }
-
-    // 2. Git text conflict on X alongside a clean-merged incoming replacement
-    // of BOTH completion identity AND acceptance on completed Y: Y must be
-    // classified at opening (`completed_task_conflict` / `completion,acceptance`),
-    // receive conflict markers, and resolve cleanly with BOTH completion and
-    // acceptance markers when choosing incoming or reconciled Y.
-    {
-        let run_dir = test_support::temp_home().unwrap();
-        let (local, peer, remote) = restore_hosts(run_dir.path(), &snapshot);
-        local.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
-        peer.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
-        // Reset the restored temp bare remote back to `base_tip` so this
-        // independent scenario pushes cleanly from `base_tip`.
-        data_worktree::git(
-            &remote,
-            &["update-ref", "refs/heads/engram-data", &base_tip],
-        );
-        let mut peer_x = sync_task_file(&peer, x_id);
-        peer_x["title"] = serde_json::json!("Peer dual-text X title");
-        let mut peer_y = sync_task_file(&peer, y_id);
-        peer_y["completion"]["actor"]["actor_id"] = serde_json::json!("peer/recomplete-y");
-        peer_y["acceptance"] = serde_json::json!(["Peer Y criteria B2"]);
-        commit_task_overrides_to_remote(
-            &peer,
-            &base_tip,
-            &[(x_id, &peer_x), (y_id, &peer_y)],
-            "Peer edits X title and replaces completed Y identity+acceptance",
-        );
-
-        let opened = plain_sync(&local, &["--json"]);
-        let open_err = String::from_utf8(opened.stderr).unwrap();
-        assert!(!opened.status.success(), "{open_err}");
-        let cid = conflict_id_from_stderr(&open_err);
-        assert!(
-            open_err.contains(&format!("edit=.engram/tasks/{}.json", x_id.0))
-                && open_err.contains(&format!("task={}", y_id.0))
-                && open_err.contains("code=unsupported_fields,completed_acceptance_conflict")
-                && open_err.contains("field=completion,acceptance"),
-            "expected text conflict X plus dual completion+acceptance classification for Y:\n{open_err}"
-        );
-        // Y's materialized conflict file must carry completion conflict markers.
-        let y_conflict_text = fs::read_to_string(local.checkout().join(format!(
-            ".engram-conflicts/{cid}/.engram/tasks/{}.json",
-            y_id.0
-        )))
-        .unwrap();
-        assert!(
-            y_conflict_text.contains("<<<<<<< local")
-                && y_conflict_text.contains(">>>>>>> incoming"),
-            "expected completion conflict markers in Y:\n{y_conflict_text}"
-        );
-
-        let mut resolved_x = sync_task_file(&local, x_id);
-        resolved_x["title"] = serde_json::json!("Resolved dual-text X title");
-        write_conflict_task(&local, &cid, x_id, &resolved_x);
-        let mut reconciled_y = peer_y.clone();
-        reconciled_y["acceptance"] = serde_json::json!(["Reconciled dual-text Y criteria C2"]);
-        write_conflict_task(&local, &cid, y_id, &reconciled_y);
-
-        let resolved = plain_sync(&local, &["--json", "--resolve-conflict", &cid]);
-        assert!(
-            resolved.status.success(),
-            "resolving X + incoming completion + reconciled acceptance on Y must succeed: {}",
-            String::from_utf8_lossy(&resolved.stderr)
-        );
-        assert_eq!(local.title(x_id), "Resolved dual-text X title");
-        assert_eq!(
-            task_acceptance_and_bindings(&local, y_id).0,
-            vec!["Reconciled dual-text Y criteria C2"]
-        );
-        let tip = remote_tip(&remote);
-        let msg = String::from_utf8(data_worktree::git(
-            local.checkout(),
-            &["show", "-s", "--format=%B", &tip],
-        ))
-        .unwrap();
-        assert!(
-            msg.contains("Engram-Completion-Refusal-v1:")
-                && msg.contains("Engram-Acceptance-Choices-v1:")
-                && msg.contains(&y_id.0.to_string()),
-            "expected both Engram-Completion-Refusal-v1 and Engram-Acceptance-Choices-v1 for Y:\n{msg}"
-        );
-        run_sync(&peer, &["--require-full-apply"]);
-        assert_eq!(peer.title(x_id), "Resolved dual-text X title");
-        assert_eq!(
-            task_acceptance_and_bindings(&peer, y_id).0,
-            vec!["Reconciled dual-text Y criteria C2"]
-        );
-        assert_store_healthy(&local);
-        assert_store_healthy(&peer);
-    }
+    verify_text_conflict_beside_clean_merged_acceptance_choices(&snapshot, x_id, y_id, z_id);
+    verify_text_conflict_beside_clean_merged_dual_completion_and_acceptance(
+        &snapshot, &base_tip, x_id, y_id,
+    );
 }
 
 #[test]
@@ -2841,10 +3057,12 @@ fn coexisting_local_and_peer_facing_acceptance_refusals_settle_in_one_resolve() 
     local.git(&["checkout", "-B", "engram-data", &local_tip]);
     local.receipt("import", &["--empty-basis"]);
     start_at_confirmed_head(&local);
-    assert_eq!(
-        task_acceptance_and_bindings(&local, y_id).0,
-        vec!["Y criteria B local"]
-    );
+    with_store(&local, |read| {
+        assert_eq!(
+            read.completed_acceptance_and_bindings(y_id).0,
+            vec!["Y criteria B local"]
+        );
+    });
 
     data_worktree::git(
         &remote,
@@ -2881,14 +3099,6 @@ fn coexisting_local_and_peer_facing_acceptance_refusals_settle_in_one_resolve() 
         "single resolve must settle both local X and peer-facing Y: {}",
         String::from_utf8_lossy(&resolved.stderr)
     );
-    assert_eq!(
-        task_acceptance_and_bindings(&local, x_id).0,
-        vec!["X criteria B peer"]
-    );
-    assert_eq!(
-        task_acceptance_and_bindings(&local, y_id).0,
-        vec!["Y criteria B local"]
-    );
     let tip = remote_tip(&remote);
     let msg = String::from_utf8(data_worktree::git(
         local.checkout(),
@@ -2904,379 +3114,364 @@ fn coexisting_local_and_peer_facing_acceptance_refusals_settle_in_one_resolve() 
 
     // Peer catches up from base_tip without another prompt and receives both.
     run_sync(&peer, &["--require-full-apply"]);
-    assert_eq!(
-        task_acceptance_and_bindings(&peer, x_id).0,
-        vec!["X criteria B peer"]
-    );
-    assert_eq!(
-        task_acceptance_and_bindings(&peer, y_id).0,
-        vec!["Y criteria B local"]
-    );
     assert_repeat_sync_is_noop(&local, &[]);
     assert_repeat_sync_is_noop(&peer, &["--require-full-apply"]);
-    assert_store_healthy(&local);
-    assert_store_healthy(&peer);
-}
-
-#[test]
-fn local_reopen_recomplete_and_mixed_held_editor_acceptance_cases() {
-    // 1. Sanctioned local reopen + acceptance edit + recompletion (new
-    // completion identity) beside an unrelated Git text conflict must NOT be
-    // blocked by completed-acceptance conflict detection or peer_refusal.
-    {
-        let fixture = test_support::temp_home().unwrap();
-        let (local, peer, remote) = new_hosts(fixture.path());
-        let text_ref = local.add_ref("Unrelated text conflict X");
-        let recompleted_ref = local.add_ref("Reopened and recompleted task");
-        local.work(&["update", &recompleted_ref, "--accept", "Old criteria A"]);
-        local.work(&["claim", &recompleted_ref]);
-        local.work(&["done", &recompleted_ref, "Initial completion"]);
-        publish_seed(&local, &peer, false);
-        for host in [&local, &peer] {
-            start_at_confirmed_head(host);
-        }
-        let [x_id, r_id] = sync_task_ids(
-            &local,
-            ["Unrelated text conflict X", "Reopened and recompleted task"],
-        );
-
-        // Peer edits X's title and publishes.
-        peer.work(&["update", &text_ref, "--title", "Peer title X"]);
-        run_sync(&peer, &["--require-full-apply"]);
-
-        // Local edits X's title (causing a Git text conflict) AND follows the
-        // sanctioned route on `recompleted_ref`: reopen -> update acceptance ->
-        // claim -> done (giving a distinct completion identity).
-        local.work(&["update", &text_ref, "--title", "Local title X"]);
-        local
-            .service()
-            .work_update_on(
-                Some(&recompleted_ref),
-                engram::WorkUpdateInput::Reopen {
-                    reason: "Revise criteria".into(),
-                    idempotency_key: "reopen-revise".into(),
-                },
-                chrono::Utc::now(),
-            )
-            .unwrap();
-        local.work(&["update", &recompleted_ref, "--accept", "Revised criteria B"]);
-        local.work(&["claim", &recompleted_ref]);
-        local.work(&["done", &recompleted_ref, "Recompleted at B"]);
-
-        let opened = plain_sync(&local, &["--json"]);
-        let open_err = String::from_utf8(opened.stderr).unwrap();
-        assert!(!opened.status.success(), "{open_err}");
-        let cid = conflict_id_from_stderr(&open_err);
-        assert!(
-            !open_err.contains(&format!("task={}", r_id.0)),
-            "re-completed task with distinct completion identity must not be misclassified as acceptance-only conflict:\n{open_err}"
-        );
-
-        fs::write(
-            local
-                .checkout()
-                .join(".engram-conflicts")
-                .join(&cid)
-                .join(".engram/project.json"),
-            sync_file(&local, ".engram/project.json"),
-        )
-        .unwrap();
-        let mut resolved_x = sync_task_file(&local, x_id);
-        resolved_x["title"] = serde_json::json!("Resolved X beside recompletion");
-        write_conflict_task(&local, &cid, x_id, &resolved_x);
-        let resolved = plain_sync(&local, &["--json", "--resolve-conflict", &cid]);
-        assert!(
-            resolved.status.success(),
-            "resolving X beside sanctioned local reopen+recomplete must succeed: {}",
-            String::from_utf8_lossy(&resolved.stderr)
-        );
-        assert_eq!(local.title(x_id), "Resolved X beside recompletion");
-        assert_eq!(
-            task_acceptance_and_bindings(&local, r_id).0,
-            vec!["Revised criteria B"]
-        );
-        assert_eq!(remote_tip(&remote), sync_head(&local));
-        assert_store_healthy(&local);
-    }
-
-    // 2. Mixed held editor (released SQLite held task H + Git text conflict X
-    // + clean-merged completed acceptance change on Y): Y must be detected
-    // against real Git parents, exposed in the comparison, and authorized via
-    // Engram-Acceptance-Choices-v1 on resolve.
-    {
-        let fixture = test_support::temp_home().unwrap();
-        let (local, peer, remote) = new_hosts(fixture.path());
-        let held_ref = local.add_ref("Held claimed task H");
-        let text_ref = local.add_ref("Text conflict task X");
-        let acc_ref = local.add_ref("Completed acceptance task Y");
-        local.work(&["update", &acc_ref, "--accept", "Base Y criteria A"]);
-        local.work(&["claim", &acc_ref]);
-        local.work(&["done", &acc_ref, "Completed Y at A"]);
-        publish_seed(&local, &peer, false);
-        for host in [&local, &peer] {
-            start_at_confirmed_head(host);
-        }
-        let [h_id, x_id, y_id] = sync_task_ids(
-            &local,
-            [
-                "Held claimed task H",
-                "Text conflict task X",
-                "Completed acceptance task Y",
-            ],
-        );
-        let local_seal = seal(&local, y_id);
-        let base_tip = sync_head(&peer);
-
-        // Peer edits H's title, X's title, AND completed task Y's acceptance.
-        let mut peer_h = sync_task_file(&peer, h_id);
-        peer_h["title"] = serde_json::json!("Peer title H");
-        let mut peer_x = sync_task_file(&peer, x_id);
-        peer_x["title"] = serde_json::json!("Peer title X");
-        let mut peer_y = sync_task_file(&peer, y_id);
-        peer_y["acceptance"] = serde_json::json!(["Peer Y criteria B"]);
-        commit_task_overrides_to_remote(
-            &peer,
-            &base_tip,
-            &[(h_id, &peer_h), (x_id, &peer_x), (y_id, &peer_y)],
-            "Peer edits H, X, and completed Y acceptance",
-        );
-
-        // Local edits X (unclaimed -> exported into local sync commit, causing
-        // a real Git text conflict on X) and claims + edits H (held local
-        // planning -> causes mixed held editor with `opening.held = Some`).
-        local.work(&["update", &text_ref, "--title", "Local title X"]);
-        local.work(&["claim", &held_ref]);
-        local.work(&["update", &held_ref, "--title", "Local held title H"]);
-
-        let cmp_dir = fixture.path().join("mixed-held-cmp");
-        let opened = plain_sync(
-            &local,
-            &["--json", "--comparison-dir", cmp_dir.to_str().unwrap()],
-        );
-        let open_err = String::from_utf8(opened.stderr).unwrap();
-        assert!(!opened.status.success(), "{open_err}");
-        let cid = conflict_id_from_stderr(&open_err);
-        // Default output without --comparison-dir must preserve metadata-only
-        // git_task_conflicts rows for held H, text-conflicted X, and Y.
-        let held_default = plain_sync(&local, &["--json"]);
-        let held_default_err = String::from_utf8(held_default.stderr).unwrap();
-        assert!(
-            !held_default.status.success()
-                && held_default_err.contains("git_task_conflicts=[")
-                && held_default_err.contains(&format!("\"task\":\"{}\"", h_id.0))
-                && held_default_err.contains(&format!("\"task\":\"{}\"", x_id.0))
-                && held_default_err.contains(&format!("\"task\":\"{}\"", y_id.0))
-                && held_default_err.contains(&format!("task={}", y_id.0))
-                && held_default_err.contains("code=completed_acceptance_conflict"),
-            "mixed held default stderr must preserve H, X, and Y rows:\n{held_default_err}"
-        );
-        let rows: Vec<Value> =
-            serde_json::from_slice(&fs::read(cmp_dir.join("git_task_conflicts.json")).unwrap())
-                .unwrap();
-        assert!(
-            rows.iter().any(|r| {
-                r["task"] == y_id.0.to_string()
-                    && r["reason"] == "completed_acceptance_conflict"
-                    && r["field"] == "acceptance"
-            }),
-            "mixed held editor comparison must expose clean-merged acceptance refusal Y: {rows:?}"
-        );
-
-        // Resolve project.json, H, X, and Y (choosing reconciled criteria C on Y).
-        fs::write(
-            local
-                .checkout()
-                .join(".engram-conflicts")
-                .join(&cid)
-                .join(".engram/project.json"),
-            sync_file(&local, ".engram/project.json"),
-        )
-        .unwrap();
-        let mut resolved_h = sync_task_file(&local, h_id);
-        resolved_h["title"] = serde_json::json!("Resolved held title H");
-        write_conflict_task(&local, &cid, h_id, &resolved_h);
-        let mut resolved_x = sync_task_file(&local, x_id);
-        resolved_x["title"] = serde_json::json!("Resolved text title X");
-        write_conflict_task(&local, &cid, x_id, &resolved_x);
-        let mut resolved_y = sync_task_file(&local, y_id);
-        resolved_y["acceptance"] = serde_json::json!(["Reconciled mixed-held Y criteria C"]);
-        write_conflict_task(&local, &cid, y_id, &resolved_y);
-
-        let resolved = plain_sync(&local, &["--json", "--resolve-conflict", &cid]);
-        assert!(
-            resolved.status.success(),
-            "mixed held editor resolve with Y acceptance choice must succeed: {}",
-            String::from_utf8_lossy(&resolved.stderr)
-        );
-        assert_eq!(local.title(h_id), "Resolved held title H");
-        assert_eq!(local.title(x_id), "Resolved text title X");
-        assert_eq!(
-            task_acceptance_and_bindings(&local, y_id).0,
-            vec!["Reconciled mixed-held Y criteria C"]
-        );
-        assert_eq!(seal(&local, y_id), local_seal);
-        let tip = remote_tip(&remote);
-        let msg = String::from_utf8(data_worktree::git(
-            local.checkout(),
-            &["show", "-s", "--format=%B", &tip],
-        ))
-        .unwrap();
-        assert!(
-            msg.contains("Engram-Acceptance-Choices-v1:") && msg.contains(&y_id.0.to_string()),
-            "expected Engram-Acceptance-Choices-v1 for Y on mixed held resolve:\n{msg}"
-        );
-        run_sync(&peer, &["--require-full-apply"]);
-        assert_eq!(
-            task_acceptance_and_bindings(&peer, y_id).0,
-            vec!["Reconciled mixed-held Y criteria C"]
-        );
-        assert_store_healthy(&local);
-        assert_store_healthy(&peer);
-    }
-
-    // 3. Two completed tasks whose clean incoming changes each replace BOTH
-    // completion identity and acceptance criteria: both must keep their full
-    // completion + acceptance classification and emit both markers on resolve.
-    {
-        let fixture = test_support::temp_home().unwrap();
-        let (local, peer, remote) = new_hosts(fixture.path());
-        let first_ref = local.add_ref("Dual task A");
-        let second_ref = local.add_ref("Dual task B");
-        local.work(&["update", &first_ref, "--accept", "Dual A criteria 1"]);
-        local.work(&["update", &second_ref, "--accept", "Dual B criteria 1"]);
-        for r in [&first_ref, &second_ref] {
-            local.work(&["claim", r]);
-            local.work(&["done", r, "Initial completion"]);
-        }
-        publish_seed(&local, &peer, false);
-        for host in [&local, &peer] {
-            start_at_confirmed_head(host);
-        }
-        let [a_id, b_id] = sync_task_ids(&local, ["Dual task A", "Dual task B"]);
-        let base_tip = sync_head(&peer);
-
-        let bump_doc = |id| {
-            let mut doc = sync_task_file(&peer, id);
-            doc["completion"]["actor"]["actor_id"] = serde_json::json!("peer/recomplete");
-            doc["acceptance"] = serde_json::json!([format!("Peer criteria for {}", id.0)]);
-            doc
-        };
-        let peer_a = bump_doc(a_id);
-        let peer_b = bump_doc(b_id);
-        commit_task_overrides_to_remote(
-            &peer,
-            &base_tip,
-            &[(a_id, &peer_a), (b_id, &peer_b)],
-            "Incoming completion+acceptance changes on two tasks",
-        );
-
-        let opened = plain_sync(&local, &["--require-full-apply", "--json"]);
-        let open_err = String::from_utf8(opened.stderr).unwrap();
-        assert!(!opened.status.success(), "{open_err}");
-        let cid = conflict_id_from_stderr(&open_err);
-        assert!(
-            open_err.contains(&a_id.0.to_string())
-                && open_err.contains(&b_id.0.to_string())
-                && open_err.contains("Edit the reported tasks under ")
-                && open_err.contains("Correct the isolated tasks and resume"),
-            "expected both dual-refusal tasks and plural instructions in stderr:\n{open_err}"
-        );
-
-        let redisplay = plain_sync(&local, &["--require-full-apply", "--json"]);
-        let redisplay_err = String::from_utf8(redisplay.stderr).unwrap();
-        assert!(
-            !redisplay.status.success()
-                && redisplay_err.contains(&a_id.0.to_string())
-                && redisplay_err.contains(&b_id.0.to_string())
-                && redisplay_err.contains("unsupported_fields,completed_acceptance_conflict")
-                && redisplay_err.contains("completion,acceptance"),
-            "fast-forward redisplay must preserve both competing completions and acceptance:\n{redisplay_err}"
-        );
-
-        // Keep incoming completion+acceptance for A, keep local completion
-        // with reconciled acceptance for B.
-        write_conflict_task(&local, &cid, a_id, &peer_a);
-        let mut reconciled_b = sync_task_file(&local, b_id);
-        reconciled_b["acceptance"] = serde_json::json!(["Reconciled B criteria"]);
-        write_conflict_task(&local, &cid, b_id, &reconciled_b);
-
-        let resolved = plain_sync(
-            &local,
-            &["--require-full-apply", "--json", "--resolve-conflict", &cid],
-        );
-        assert!(
-            resolved.status.success(),
-            "dual completion+acceptance resolve must succeed: {}",
-            String::from_utf8_lossy(&resolved.stderr)
-        );
-        assert_eq!(
-            task_acceptance_and_bindings(&local, a_id).0,
-            vec![format!("Peer criteria for {}", a_id.0)]
-        );
-        assert_eq!(
-            task_acceptance_and_bindings(&local, b_id).0,
-            vec!["Reconciled B criteria"]
-        );
-        let tip = remote_tip(&remote);
-        let msg = String::from_utf8(data_worktree::git(
-            local.checkout(),
-            &["show", "-s", "--format=%B", &tip],
-        ))
-        .unwrap();
-        let ff_line = msg
-            .lines()
-            .find(|line| line.starts_with("Engram-Completion-Fast-Forward-v1:"))
-            .unwrap_or_default();
-        let acc_line = msg
-            .lines()
-            .find(|line| line.starts_with("Engram-Acceptance-Choices-v1:"))
-            .unwrap_or_default();
-        assert!(
-            ff_line.contains(&a_id.0.to_string())
-                && ff_line.contains(&b_id.0.to_string())
-                && acc_line.contains(&a_id.0.to_string())
-                && acc_line.contains(&b_id.0.to_string()),
-            "expected both completion and acceptance markers covering both tasks:\n{msg}"
-        );
-        assert_store_healthy(&local);
+    for host in [&local, &peer] {
+        with_store(host, |read| {
+            assert_eq!(
+                read.completed_acceptance_and_bindings(x_id).0,
+                vec!["X criteria B peer"]
+            );
+            assert_eq!(
+                read.completed_acceptance_and_bindings(y_id).0,
+                vec!["Y criteria B local"]
+            );
+            read.assert_healthy();
+        });
     }
 }
 
 #[test]
-fn mixed_acceptance_and_other_validation_blockers_preserve_opening_and_redisplay_rows() {
+fn sanctioned_local_reopen_and_recomplete_beside_text_conflict_succeeds() {
+    // Sanctioned local reopen + acceptance edit + recompletion (new completion
+    // identity) beside an unrelated Git text conflict must NOT be blocked by
+    // completed-acceptance conflict detection or peer_refusal.
     let fixture = test_support::temp_home().unwrap();
     let (local, peer, remote) = new_hosts(fixture.path());
-    let y_ref = local.add_ref("Completed acceptance task Y");
-    let z_ref = local.add_ref("Other blocker task Z");
-    let w_ref = local.add_ref("Completed relation blocker W");
-    let u_ref = local.add_ref("Local divergent task U");
-    local.work(&["update", &y_ref, "--accept", "Base Y criteria"]);
-    local.work(&["claim", &y_ref]);
-    local.work(&["note", &y_ref, "Retained Y decision", "--decision"]);
-    local.work(&["done", &y_ref, "Completed Y"]);
-    local.work(&["claim", &w_ref]);
-    local.work(&["note", &w_ref, "Retained W decision", "--decision"]);
-    local.work(&["done", &w_ref, "Completed W"]);
+    let text_ref = local.add_ref("Unrelated text conflict X");
+    let recompleted_ref = local.add_ref("Reopened and recompleted task");
+    local.work(&["update", &recompleted_ref, "--accept", "Old criteria A"]);
+    local.work(&["claim", &recompleted_ref]);
+    local.work(&["done", &recompleted_ref, "Initial completion"]);
     publish_seed(&local, &peer, false);
     for host in [&local, &peer] {
         start_at_confirmed_head(host);
     }
-    let [y_id, z_id, w_id] = sync_task_ids(
+    let [x_id, r_id] = sync_task_ids(
+        &local,
+        ["Unrelated text conflict X", "Reopened and recompleted task"],
+    );
+
+    // Peer edits X's title and publishes.
+    peer.work(&["update", &text_ref, "--title", "Peer title X"]);
+    run_sync(&peer, &["--require-full-apply"]);
+
+    // Local edits X's title (causing a Git text conflict) AND follows the
+    // sanctioned route on `recompleted_ref`: reopen -> update acceptance ->
+    // claim -> done (giving a distinct completion identity).
+    local.work(&["update", &text_ref, "--title", "Local title X"]);
+    local
+        .service()
+        .work_update_on(
+            Some(&recompleted_ref),
+            engram::WorkUpdateInput::Reopen {
+                reason: "Revise criteria".into(),
+                idempotency_key: "reopen-revise".into(),
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    local.work(&["update", &recompleted_ref, "--accept", "Revised criteria B"]);
+    local.work(&["claim", &recompleted_ref]);
+    local.work(&["done", &recompleted_ref, "Recompleted at B"]);
+
+    let opened = plain_sync(&local, &["--json"]);
+    let open_err = String::from_utf8(opened.stderr).unwrap();
+    assert!(!opened.status.success(), "{open_err}");
+    let cid = conflict_id_from_stderr(&open_err);
+    assert!(
+        !open_err.contains(&format!("task={}", r_id.0)),
+        "re-completed task with distinct completion identity must not be misclassified as acceptance-only conflict:\n{open_err}"
+    );
+
+    fs::write(
+        local
+            .checkout()
+            .join(".engram-conflicts")
+            .join(&cid)
+            .join(".engram/project.json"),
+        sync_file(&local, ".engram/project.json"),
+    )
+    .unwrap();
+    let mut resolved_x = sync_task_file(&local, x_id);
+    resolved_x["title"] = serde_json::json!("Resolved X beside recompletion");
+    write_conflict_task(&local, &cid, x_id, &resolved_x);
+    let resolved = plain_sync(&local, &["--json", "--resolve-conflict", &cid]);
+    assert!(
+        resolved.status.success(),
+        "resolving X beside sanctioned local reopen+recomplete must succeed: {}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    assert_eq!(remote_tip(&remote), sync_head(&local));
+    with_store(&local, |read| {
+        assert_eq!(read.title(x_id), "Resolved X beside recompletion");
+        assert_eq!(
+            read.completed_acceptance_and_bindings(r_id).0,
+            vec!["Revised criteria B"]
+        );
+        read.assert_healthy();
+    });
+}
+
+#[test]
+fn mixed_held_editor_preserves_and_resolves_clean_merged_completed_acceptance() {
+    // Mixed held editor (released SQLite held task H + Git text conflict X +
+    // clean-merged completed acceptance change on Y): Y must be detected
+    // against real Git parents, exposed in the comparison, and authorized via
+    // Engram-Acceptance-Choices-v1 on resolve.
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let held_ref = local.add_ref("Held claimed task H");
+    let text_ref = local.add_ref("Text conflict task X");
+    let acc_ref = local.add_ref("Completed acceptance task Y");
+    local.work(&["update", &acc_ref, "--accept", "Base Y criteria A"]);
+    local.work(&["claim", &acc_ref]);
+    local.work(&["done", &acc_ref, "Completed Y at A"]);
+    publish_seed(&local, &peer, false);
+    for host in [&local, &peer] {
+        start_at_confirmed_head(host);
+    }
+    let [h_id, x_id, y_id] = sync_task_ids(
         &local,
         [
+            "Held claimed task H",
+            "Text conflict task X",
             "Completed acceptance task Y",
-            "Other blocker task Z",
-            "Completed relation blocker W",
         ],
     );
+    let local_seal = seal(&local, y_id);
     let base_tip = sync_head(&peer);
-    let base_z = sync_task_file(&peer, z_id);
-    let base_w = sync_task_file(&peer, w_id);
-    let mut peer_y = sync_task_file(&peer, y_id);
-    peer_y["acceptance"] = serde_json::json!(["Peer Y criteria"]);
-    local.work(&["update", &u_ref, "--title", "Local divergent U title"]);
-    let snapshot = test_support::DirSnapshot::capture(fixture.path());
 
+    // Peer edits H's title, X's title, AND completed task Y's acceptance.
+    let mut peer_h = sync_task_file(&peer, h_id);
+    peer_h["title"] = serde_json::json!("Peer title H");
+    let mut peer_x = sync_task_file(&peer, x_id);
+    peer_x["title"] = serde_json::json!("Peer title X");
+    let mut peer_y = sync_task_file(&peer, y_id);
+    peer_y["acceptance"] = serde_json::json!(["Peer Y criteria B"]);
+    commit_task_overrides_to_remote(
+        &peer,
+        &base_tip,
+        &[(h_id, &peer_h), (x_id, &peer_x), (y_id, &peer_y)],
+        "Peer edits H, X, and completed Y acceptance",
+    );
+
+    // Local edits X (unclaimed -> exported into local sync commit, causing a
+    // real Git text conflict on X) and claims + edits H (held local planning
+    // -> causes mixed held editor with `opening.held = Some`).
+    local.work(&["update", &text_ref, "--title", "Local title X"]);
+    local.work(&["claim", &held_ref]);
+    local.work(&["update", &held_ref, "--title", "Local held title H"]);
+
+    let cmp_dir = fixture.path().join("mixed-held-cmp");
+    let opened = plain_sync(
+        &local,
+        &["--json", "--comparison-dir", cmp_dir.to_str().unwrap()],
+    );
+    let open_err = String::from_utf8(opened.stderr).unwrap();
+    assert!(!opened.status.success(), "{open_err}");
+    let cid = conflict_id_from_stderr(&open_err);
+    // Default output without --comparison-dir must preserve metadata-only
+    // git_task_conflicts rows for held H, text-conflicted X, and Y.
+    let held_default = plain_sync(&local, &["--json"]);
+    let held_default_err = String::from_utf8(held_default.stderr).unwrap();
+    assert!(
+        !held_default.status.success()
+            && held_default_err.contains("git_task_conflicts=[")
+            && held_default_err.contains(&format!("\"task\":\"{}\"", h_id.0))
+            && held_default_err.contains(&format!("\"task\":\"{}\"", x_id.0))
+            && held_default_err.contains(&format!("\"task\":\"{}\"", y_id.0))
+            && held_default_err.contains(&format!("task={}", y_id.0))
+            && held_default_err.contains("code=completed_acceptance_conflict"),
+        "mixed held default stderr must preserve H, X, and Y rows:\n{held_default_err}"
+    );
+    let rows: Vec<Value> =
+        serde_json::from_slice(&fs::read(cmp_dir.join("git_task_conflicts.json")).unwrap())
+            .unwrap();
+    assert!(
+        rows.iter().any(|r| {
+            r["task"] == y_id.0.to_string()
+                && r["reason"] == "completed_acceptance_conflict"
+                && r["field"] == "acceptance"
+        }),
+        "mixed held editor comparison must expose clean-merged acceptance refusal Y: {rows:?}"
+    );
+
+    // Resolve project.json, H, X, and Y (choosing reconciled criteria C on Y).
+    fs::write(
+        local
+            .checkout()
+            .join(".engram-conflicts")
+            .join(&cid)
+            .join(".engram/project.json"),
+        sync_file(&local, ".engram/project.json"),
+    )
+    .unwrap();
+    let mut resolved_h = sync_task_file(&local, h_id);
+    resolved_h["title"] = serde_json::json!("Resolved held title H");
+    write_conflict_task(&local, &cid, h_id, &resolved_h);
+    let mut resolved_x = sync_task_file(&local, x_id);
+    resolved_x["title"] = serde_json::json!("Resolved text title X");
+    write_conflict_task(&local, &cid, x_id, &resolved_x);
+    let mut resolved_y = sync_task_file(&local, y_id);
+    resolved_y["acceptance"] = serde_json::json!(["Reconciled mixed-held Y criteria C"]);
+    write_conflict_task(&local, &cid, y_id, &resolved_y);
+
+    let resolved = plain_sync(&local, &["--json", "--resolve-conflict", &cid]);
+    assert!(
+        resolved.status.success(),
+        "mixed held editor resolve with Y acceptance choice must succeed: {}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    with_store(&local, |read| {
+        assert_eq!(read.title(h_id), "Resolved held title H");
+        assert_eq!(read.title(x_id), "Resolved text title X");
+        assert_eq!(
+            read.completed_acceptance_and_bindings(y_id).0,
+            vec!["Reconciled mixed-held Y criteria C"]
+        );
+        read.assert_healthy();
+    });
+    assert_eq!(seal(&local, y_id), local_seal);
+    let tip = remote_tip(&remote);
+    let msg = String::from_utf8(data_worktree::git(
+        local.checkout(),
+        &["show", "-s", "--format=%B", &tip],
+    ))
+    .unwrap();
+    assert!(
+        msg.contains("Engram-Acceptance-Choices-v1:") && msg.contains(&y_id.0.to_string()),
+        "expected Engram-Acceptance-Choices-v1 for Y on mixed held resolve:\n{msg}"
+    );
+    run_sync(&peer, &["--require-full-apply"]);
+    with_store(&peer, |read| {
+        assert_eq!(
+            read.completed_acceptance_and_bindings(y_id).0,
+            vec!["Reconciled mixed-held Y criteria C"]
+        );
+        read.assert_healthy();
+    });
+}
+
+#[test]
+fn dual_completed_tasks_keep_full_completion_and_acceptance_markers_on_fast_forward() {
+    // Two completed tasks whose clean incoming changes each replace BOTH
+    // completion identity and acceptance criteria: both must keep their full
+    // completion + acceptance classification and emit both markers on resolve.
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, remote) = new_hosts(fixture.path());
+    let first_ref = local.add_ref("Dual task A");
+    let second_ref = local.add_ref("Dual task B");
+    local.work(&["update", &first_ref, "--accept", "Dual A criteria 1"]);
+    local.work(&["update", &second_ref, "--accept", "Dual B criteria 1"]);
+    for r in [&first_ref, &second_ref] {
+        local.work(&["claim", r]);
+        local.work(&["done", r, "Initial completion"]);
+    }
+    publish_seed(&local, &peer, false);
+    for host in [&local, &peer] {
+        start_at_confirmed_head(host);
+    }
+    let [a_id, b_id] = sync_task_ids(&local, ["Dual task A", "Dual task B"]);
+    let base_tip = sync_head(&peer);
+
+    let bump_doc = |id| {
+        let mut doc = sync_task_file(&peer, id);
+        doc["completion"]["actor"]["actor_id"] = serde_json::json!("peer/recomplete");
+        doc["acceptance"] = serde_json::json!([format!("Peer criteria for {}", id.0)]);
+        doc
+    };
+    let peer_a = bump_doc(a_id);
+    let peer_b = bump_doc(b_id);
+    commit_task_overrides_to_remote(
+        &peer,
+        &base_tip,
+        &[(a_id, &peer_a), (b_id, &peer_b)],
+        "Incoming completion+acceptance changes on two tasks",
+    );
+
+    let opened = plain_sync(&local, &["--require-full-apply", "--json"]);
+    let open_err = String::from_utf8(opened.stderr).unwrap();
+    assert!(!opened.status.success(), "{open_err}");
+    let cid = conflict_id_from_stderr(&open_err);
+    assert!(
+        open_err.contains(&a_id.0.to_string())
+            && open_err.contains(&b_id.0.to_string())
+            && open_err.contains("Edit the reported tasks under ")
+            && open_err.contains("Correct the isolated tasks and resume"),
+        "expected both dual-refusal tasks and plural instructions in stderr:\n{open_err}"
+    );
+
+    let redisplay = plain_sync(&local, &["--require-full-apply", "--json"]);
+    let redisplay_err = String::from_utf8(redisplay.stderr).unwrap();
+    assert!(
+        !redisplay.status.success()
+            && redisplay_err.contains(&a_id.0.to_string())
+            && redisplay_err.contains(&b_id.0.to_string())
+            && redisplay_err.contains("unsupported_fields,completed_acceptance_conflict")
+            && redisplay_err.contains("completion,acceptance"),
+        "fast-forward redisplay must preserve both competing completions and acceptance:\n{redisplay_err}"
+    );
+
+    // Keep incoming completion+acceptance for A, keep local completion with
+    // reconciled acceptance for B.
+    write_conflict_task(&local, &cid, a_id, &peer_a);
+    let mut reconciled_b = sync_task_file(&local, b_id);
+    reconciled_b["acceptance"] = serde_json::json!(["Reconciled B criteria"]);
+    write_conflict_task(&local, &cid, b_id, &reconciled_b);
+
+    let resolved = plain_sync(
+        &local,
+        &["--require-full-apply", "--json", "--resolve-conflict", &cid],
+    );
+    assert!(
+        resolved.status.success(),
+        "dual completion+acceptance resolve must succeed: {}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    with_store(&local, |read| {
+        assert_eq!(
+            read.completed_acceptance_and_bindings(a_id).0,
+            vec![format!("Peer criteria for {}", a_id.0)]
+        );
+        assert_eq!(
+            read.completed_acceptance_and_bindings(b_id).0,
+            vec!["Reconciled B criteria"]
+        );
+        read.assert_healthy();
+    });
+    let tip = remote_tip(&remote);
+    let msg = String::from_utf8(data_worktree::git(
+        local.checkout(),
+        &["show", "-s", "--format=%B", &tip],
+    ))
+    .unwrap();
+    let ff_line = msg
+        .lines()
+        .find(|line| line.starts_with("Engram-Completion-Fast-Forward-v1:"))
+        .unwrap_or_default();
+    let acc_line = msg
+        .lines()
+        .find(|line| line.starts_with("Engram-Acceptance-Choices-v1:"))
+        .unwrap_or_default();
+    assert!(
+        ff_line.contains(&a_id.0.to_string())
+            && ff_line.contains(&b_id.0.to_string())
+            && acc_line.contains(&a_id.0.to_string())
+            && acc_line.contains(&b_id.0.to_string()),
+        "expected both completion and acceptance markers covering both tasks:\n{msg}"
+    );
+}
+
+fn verify_divergent_blockers_preserve_acceptance_and_fallback_completion(
+    snapshot: &test_support::DirSnapshot,
+    base_tip: &str,
+    z_ref: &str,
+    ids: (engram::WorkId, engram::WorkId, engram::WorkId),
+    docs: (&Value, &Value, &Value),
+) {
+    let (y_id, z_id, w_id) = ids;
+    let (base_z, base_w, peer_y) = docs;
     // Variant A: acceptance refusal + one-sided unsupported `kind` blocker on Z.
     // Variant B: whole-document validation error on Z + one-sided acceptance on Y.
     // Variant A2: acceptance refusal + completed-task prerequisite / decision edit on W.
@@ -3333,11 +3528,9 @@ fn mixed_acceptance_and_other_validation_blockers_preserve_opening_and_redisplay
         ),
     ] {
         let run_dir = test_support::temp_home().unwrap();
-        let (local, peer, remote) = restore_hosts(run_dir.path(), &snapshot);
-        local.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
-        peer.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
+        let (local, peer, _remote) = restore_hosts(run_dir.path(), snapshot);
         if touch_z_locally {
-            local.work(&["update", &z_ref, "--title", "Local Z title"]);
+            local.work(&["update", z_ref, "--title", "Local Z title"]);
         }
         let mut peer_w_comp = base_w.clone();
         peer_w_comp["completion"]["actor"]["actor_id"] =
@@ -3345,16 +3538,16 @@ fn mixed_acceptance_and_other_validation_blockers_preserve_opening_and_redisplay
         let with_fallback_comp = label == "whole-document-validation-blocker";
         let overrides: Vec<(engram::WorkId, &Value)> = if with_fallback_comp {
             vec![
-                (y_id, &peer_y),
+                (y_id, peer_y),
                 (blocker_id, &bad_blocker),
                 (w_id, &peer_w_comp),
             ]
         } else {
-            vec![(y_id, &peer_y), (blocker_id, &bad_blocker)]
+            vec![(y_id, peer_y), (blocker_id, &bad_blocker)]
         };
         commit_task_overrides_to_remote(
             &peer,
-            &base_tip,
+            base_tip,
             &overrides,
             &format!("Peer acceptance + {label}"),
         );
@@ -3435,25 +3628,33 @@ fn mixed_acceptance_and_other_validation_blockers_preserve_opening_and_redisplay
             "{label}: resolve failed: {}",
             String::from_utf8_lossy(&resolved.stderr)
         );
-        assert_eq!(
-            task_acceptance_and_bindings(&local, y_id).0,
-            vec![format!("Reconciled {label}")]
-        );
+        with_store(&local, |read| {
+            assert_eq!(
+                read.completed_acceptance_and_bindings(y_id).0,
+                vec![format!("Reconciled {label}")]
+            );
+            read.assert_healthy();
+        });
         if with_fallback_comp {
             assert_eq!(
                 sync_task_file(&local, w_id)["completion"]["actor"]["actor_id"],
                 serde_json::json!("peer/whole-doc-fallback")
             );
         }
-        assert_store_healthy(&local);
     }
+}
 
-    // Variant C, D & E: fast-forward on the SAME completed task Y changing
-    // independent blocker(s) (`kind`, `prerequisites`, or BOTH `kind` and
-    // `prerequisites`) alongside `acceptance` (with completion identity
-    // unchanged) must classify every blocker, render all reason and field
-    // labels across opening AND redisplay, and settle in one resolve+resume
-    // once the blockers are restored.
+fn verify_same_task_fast_forward_blockers_preserve_all_classifications(
+    snapshot: &test_support::DirSnapshot,
+    y_id: engram::WorkId,
+    z_id: engram::WorkId,
+) {
+    // Fast-forward on the SAME completed task Y changing independent
+    // blocker(s) (`kind`, `prerequisites`, BOTH `kind` and `prerequisites`, or
+    // `decisions`) alongside `acceptance` (with completion identity unchanged)
+    // must classify every blocker, render all reason and field labels across
+    // opening AND redisplay, and settle in one resolve+resume once the
+    // blockers are restored.
     for (label, mutations, expected_code, expected_field) in [
         (
             "same-task-ff-kind",
@@ -3484,9 +3685,7 @@ fn mixed_acceptance_and_other_validation_blockers_preserve_opening_and_redisplay
         ),
     ] {
         let ff_dir = test_support::temp_home().unwrap();
-        let (local, peer, remote) = restore_hosts(ff_dir.path(), &snapshot);
-        local.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
-        peer.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
+        let (local, _peer, _remote) = restore_hosts(ff_dir.path(), snapshot);
         // Export local's U edit first so the peer commit is a strict fast-forward.
         run_sync(&local, &[]);
         let ff_base = sync_head(&local);
@@ -3533,18 +3732,63 @@ fn mixed_acceptance_and_other_validation_blockers_preserve_opening_and_redisplay
             "{label} resolve failed: {}",
             String::from_utf8_lossy(&resolved.stderr)
         );
-        assert_eq!(
-            task_acceptance_and_bindings(&local, y_id).0,
-            vec![format!("Reconciled {label} criteria")]
-        );
-        assert_store_healthy(&local);
+        with_store(&local, |read| {
+            assert_eq!(
+                read.completed_acceptance_and_bindings(y_id).0,
+                vec![format!("Reconciled {label} criteria")]
+            );
+            read.assert_healthy();
+        });
     }
-
-    assert_ff_peer_reopen_keeps_acceptance_editor_open(&snapshot, y_id, w_id);
-    let _ = remote;
 }
 
-fn assert_ff_peer_reopen_keeps_acceptance_editor_open(
+#[test]
+fn mixed_acceptance_and_other_validation_blockers_preserve_opening_and_redisplay_rows() {
+    let fixture = test_support::temp_home().unwrap();
+    let (local, peer, _remote) = new_hosts(fixture.path());
+    let y_ref = local.add_ref("Completed acceptance task Y");
+    let z_ref = local.add_ref("Other blocker task Z");
+    let w_ref = local.add_ref("Completed relation blocker W");
+    let u_ref = local.add_ref("Local divergent task U");
+    local.work(&["update", &y_ref, "--accept", "Base Y criteria"]);
+    local.work(&["claim", &y_ref]);
+    local.work(&["note", &y_ref, "Retained Y decision", "--decision"]);
+    local.work(&["done", &y_ref, "Completed Y"]);
+    local.work(&["claim", &w_ref]);
+    local.work(&["note", &w_ref, "Retained W decision", "--decision"]);
+    local.work(&["done", &w_ref, "Completed W"]);
+    publish_seed(&local, &peer, false);
+    for host in [&local, &peer] {
+        start_at_confirmed_head(host);
+    }
+    let [y_id, z_id, w_id] = sync_task_ids(
+        &local,
+        [
+            "Completed acceptance task Y",
+            "Other blocker task Z",
+            "Completed relation blocker W",
+        ],
+    );
+    let base_tip = sync_head(&peer);
+    let base_z = sync_task_file(&peer, z_id);
+    let base_w = sync_task_file(&peer, w_id);
+    let mut peer_y = sync_task_file(&peer, y_id);
+    peer_y["acceptance"] = serde_json::json!(["Peer Y criteria"]);
+    local.work(&["update", &u_ref, "--title", "Local divergent U title"]);
+    let snapshot = test_support::DirSnapshot::capture(fixture.path());
+
+    verify_divergent_blockers_preserve_acceptance_and_fallback_completion(
+        &snapshot,
+        &base_tip,
+        &z_ref,
+        (y_id, z_id, w_id),
+        (&base_z, &base_w, &peer_y),
+    );
+    verify_same_task_fast_forward_blockers_preserve_all_classifications(&snapshot, y_id, z_id);
+    verify_fast_forward_peer_reopen_keeps_acceptance_editor_open(&snapshot, y_id, w_id);
+}
+
+fn verify_fast_forward_peer_reopen_keeps_acceptance_editor_open(
     snapshot: &test_support::DirSnapshot,
     y_id: engram::WorkId,
     w_id: engram::WorkId,
@@ -3554,9 +3798,7 @@ fn assert_ff_peer_reopen_keeps_acceptance_editor_open(
     // an ordinary unsupported_fields (lifecycle,completion) blocker and still
     // open the conflict editor for Y.
     let ff_dir = test_support::temp_home().unwrap();
-    let (local, peer, remote) = restore_hosts(ff_dir.path(), snapshot);
-    local.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
-    peer.git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
+    let (local, _peer, _remote) = restore_hosts(ff_dir.path(), snapshot);
     run_sync(&local, &[]);
     let ff_base = sync_head(&local);
     let mut ff_y = sync_task_file(&local, y_id);
@@ -3607,10 +3849,12 @@ fn assert_ff_peer_reopen_keeps_acceptance_editor_open(
         "ff-peer-reopen resolve failed: {}",
         String::from_utf8_lossy(&resolved.stderr)
     );
-    assert_eq!(
-        task_acceptance_and_bindings(&local, y_id).0,
-        vec!["Reconciled Y after peer reopen"]
-    );
+    with_store(&local, |read| {
+        assert_eq!(
+            read.completed_acceptance_and_bindings(y_id).0,
+            vec!["Reconciled Y after peer reopen"]
+        );
+        read.assert_healthy();
+    });
     assert_eq!(sync_task_file(&local, w_id)["lifecycle"], "completed");
-    assert_store_healthy(&local);
 }
