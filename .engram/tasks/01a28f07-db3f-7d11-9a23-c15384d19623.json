@@ -1,0 +1,30 @@
+{
+  "id": "01a28f07-db3f-7d11-9a23-c15384d19623",
+  "external_ref": null,
+  "title": "Simplify how sync checks completed-task criteria against a recorded resolution",
+  "outcome": "Ordinary import, merge and resume should compare acceptance criteria and bindings consistently without constructing maps of task pairs just to discard the first entry. Keep the existing resolver and all user-visible decisions unchanged.",
+  "acceptance": [
+    "In task_sync_completion.rs, use one comparison of criteria and bindings for full tasks and historical summaries. Preserve when either parent must be completed versus when both must be completed, completion identity, and the exact fields in conflict diagnostics. Show which duplicate branches and temporary maps were removed from production code.",
+    "Use existing focused tests to show the first resolve, peer import, unchanged repeat and conflicting or unverified choice cases still behave as before. Preserve independent edits and the original completion. Record the before/after production diff and explain any remaining differences in the decision paths."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 1,
+  "labels": [
+    "pre-coordination",
+    "refactor",
+    "sync",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": "01a28a15-d149-74a0-8835-21a2e3b3ca0f",
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
