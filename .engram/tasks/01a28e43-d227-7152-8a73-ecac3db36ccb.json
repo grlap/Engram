@@ -1,0 +1,27 @@
+{
+  "id": "01a28e43-d227-7152-8a73-ecac3db36ccb",
+  "external_ref": null,
+  "title": "Align completion_choice.rs:2153 test comment with its B-to-C setup",
+  "outcome": "Replace the overstated comment at `tests/cli_integration/task_sync_cli/completion_choice.rs:2153` with an accurate description of the B-to-C setup.",
+  "acceptance": [
+    "The test comment near `tests/cli_integration/task_sync_cli/completion_choice.rs:2153` accurately describes the verified B-to-C setup without promising a negative carry-forward refusal assertion."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "review-followup",
+    "task-sync"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}

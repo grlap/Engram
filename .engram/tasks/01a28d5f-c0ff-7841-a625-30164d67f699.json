@@ -19,12 +19,19 @@
   ],
   "assigned_to": "session-28854",
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": null,
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Published the engineering motto in identical Engram instructions and taught all review lenses to trace concrete failures, consider code removal and keep hypothetical improvements informational. Independent acceptance 2/2. Exact master and installation confirmed, ordinary sync completed.",
+    "completed_at": "2026-12-19T10:38:31.534052800Z",
+    "actor": {
+      "actor_id": "greg/codex",
+      "actor_kind": "agent"
+    }
+  }
 }
