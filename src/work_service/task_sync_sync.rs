@@ -2257,21 +2257,18 @@ impl LocalWorkService {
                                     title_exclusions,
                                     &head_id,
                                     |outcome| {
-                                        let rejected: Vec<&TaskSyncTaskResult> = outcome
-                                            .result
-                                            .tasks
-                                            .iter()
-                                            .filter(|task| task.status != TaskSyncTaskStatus::Applied)
-                                            .collect();
+                                        let rejected = select_pre_ref_rejected_tasks(
+                                            &outcome.result.tasks,
+                                            PreRefTaskAdmission::RequireAllApplied,
+                                        )
+                                        .rejected;
                                         if outcome.memory_partial || !rejected.is_empty() {
                                             let reason = first_outcome_unapplied_reason(
                                                 &outcome.memories,
                                                 rejected.iter().copied(),
                                             );
-                                            let active_run = rejected.iter().any(|task| {
-                                                task.status == TaskSyncTaskStatus::Held
-                                                    && task.reason.as_deref() == Some("active_run")
-                                            });
+                                            let active_run =
+                                                rejected.iter().copied().any(is_active_run_hold);
                                             let (issue, claim_remedy) = if active_run {
                                                 (ResolutionIssue::Held, "release the blocking claim and retry after addressing any other blockers, or ")
                                             } else {
@@ -4798,36 +4795,26 @@ impl LocalWorkService {
                 Ok(())
             },
             |outcome, meta| {
-                let unapplied_tasks = outcome
-                    .result
-                    .tasks
-                    .iter()
-                    .filter(|task| task.status != TaskSyncTaskStatus::Applied)
-                    .collect::<Vec<_>>();
                 // A fast-forward also records a new active run hold atomically
                 // with the ref advance. The post-import check still reports it.
-                let fast_forward_rejected: Vec<&TaskSyncTaskResult> = unapplied_tasks
-                    .iter()
-                    .copied()
-                    .filter(|task| {
-                        !(task_hold_admitted(task, None)
-                            || (task.status == TaskSyncTaskStatus::Held
-                                && task.reason.as_deref() == Some("active_run")))
-                    })
-                    .collect();
-                if memory_refused(&outcome.memories) || !fast_forward_rejected.is_empty() {
+                let selection = select_pre_ref_rejected_tasks(
+                    &outcome.result.tasks,
+                    PreRefTaskAdmission::FastForward,
+                );
+                let memory_failure = memory_refused(&outcome.memories);
+                if memory_failure || !selection.rejected.is_empty() {
                     let reason = first_outcome_unapplied_reason(
                         &outcome.memories,
-                        fast_forward_rejected.iter().copied(),
+                        selection.rejected.iter().copied(),
                     );
                     let message = format!(
                         "fast-forward candidate commit {incoming} failed pre-CAS admission: {reason}"
                     );
                     return Err(completion_admission_error(
                         CompletionImportStage::FastForward,
-                        &fast_forward_rejected,
+                        &selection.rejected,
                         &outcome.result.tasks,
-                        memory_refused(&outcome.memories),
+                        memory_failure,
                         message,
                     ));
                 }
@@ -4836,7 +4823,7 @@ impl LocalWorkService {
                 // after `pre_tx_diverged` was sampled).
                 let in_tx_diverged = meta.pre_tx_diverged
                     || !outcome.head.unexported.is_empty()
-                    || !unapplied_tasks.is_empty();
+                    || selection.has_unapplied;
                 if !full_admitted.get() && meta.structural_changes && in_tx_diverged {
                     admit_sync_candidate_commit(
                         repo,
@@ -4973,15 +4960,11 @@ impl LocalWorkService {
                 Ok(())
             },
             |outcome, meta| {
-                let rejected_tasks: Vec<&TaskSyncTaskResult> = outcome
-                    .result
-                    .tasks
-                    .iter()
-                    .filter(|task| {
-                        task.status != TaskSyncTaskStatus::Applied
-                            && !task_hold_admitted(task, confirming_holds)
-                    })
-                    .collect();
+                let rejected_tasks = select_pre_ref_rejected_tasks(
+                    &outcome.result.tasks,
+                    PreRefTaskAdmission::Merge { confirming_holds },
+                )
+                .rejected;
                 let memory_failure = memory_refused(&outcome.memories);
                 if let Some(merge) = fresh && !memory_failure && !rejected_tasks.is_empty() {
                     deferral = merge.admit(repo, candidate, &rejected_tasks, outcome)
@@ -5005,7 +4988,7 @@ impl LocalWorkService {
                         CompletionImportStage::Merge,
                         &rejected_tasks,
                         &outcome.result.tasks,
-                        memory_refused(&outcome.memories),
+                        memory_failure,
                         message,
                     ));
                 }
@@ -5973,6 +5956,54 @@ pub(super) fn task_hold_admitted(
             }
             _ => false,
         }
+}
+
+fn is_active_run_hold(task: &TaskSyncTaskResult) -> bool {
+    task.status == TaskSyncTaskStatus::Held && task.reason.as_deref() == Some("active_run")
+}
+
+#[derive(Clone, Copy)]
+enum PreRefTaskAdmission<'a> {
+    RequireAllApplied,
+    FastForward,
+    Merge {
+        confirming_holds: Option<&'a BTreeSet<WorkId>>,
+    },
+}
+
+struct SelectedTaskRefusals<'a> {
+    rejected: Vec<&'a TaskSyncTaskResult>,
+    has_unapplied: bool,
+}
+
+fn select_pre_ref_rejected_tasks<'a>(
+    tasks: &'a [TaskSyncTaskResult],
+    admission: PreRefTaskAdmission<'_>,
+) -> SelectedTaskRefusals<'a> {
+    let mut rejected = Vec::new();
+    let mut has_unapplied = false;
+    for task in tasks {
+        if task.status == TaskSyncTaskStatus::Applied {
+            continue;
+        }
+        has_unapplied = true;
+        let admitted = match admission {
+            PreRefTaskAdmission::RequireAllApplied => false,
+            PreRefTaskAdmission::FastForward => {
+                task_hold_admitted(task, None) || is_active_run_hold(task)
+            }
+            PreRefTaskAdmission::Merge { confirming_holds } => {
+                task_hold_admitted(task, confirming_holds)
+            }
+        };
+        if !admitted {
+            rejected.push(task);
+        }
+    }
+    SelectedTaskRefusals {
+        rejected,
+        has_unapplied,
+    }
 }
 
 enum UnappliedOutcomeReason<'a> {
@@ -9321,6 +9352,95 @@ mod tests {
         );
         assert_eq!(dual_refusal.acceptance_map().len(), 2);
         assert_eq!(dual_refusal.other_unapplied_tasks, 0);
+    }
+
+    #[test]
+    fn select_pre_ref_rejected_tasks_preserves_order_and_mode_rules() {
+        let row = |status, reason: Option<&str>| TaskSyncTaskResult {
+            task: WorkId(uuid::Uuid::now_v7()),
+            status,
+            reason: reason.map(str::to_owned),
+            detail: None,
+            completed_conflict: None,
+            other_blockers: Vec::new(),
+        };
+        let applied = row(TaskSyncTaskStatus::Applied, None);
+        let pending = row(TaskSyncTaskStatus::Held, Some("selected_planning_pending"));
+        let local_unpub = row(TaskSyncTaskStatus::Held, Some("local_planning_unpublished"));
+        let active_run = row(TaskSyncTaskStatus::Held, Some("active_run"));
+        let local_changed = row(TaskSyncTaskStatus::Held, Some("local_planning_changed"));
+        let refused = row(TaskSyncTaskStatus::Refused, Some("unsupported_fields"));
+
+        let mixed = [
+            applied,
+            pending,
+            local_unpub,
+            active_run,
+            local_changed,
+            refused,
+        ];
+        let ids = |rows: &[&TaskSyncTaskResult]| rows.iter().map(|r| r.task).collect::<Vec<_>>();
+
+        // Applied-only input reports no rejections and no unapplied tasks.
+        let clean = select_pre_ref_rejected_tasks(&mixed[..1], PreRefTaskAdmission::FastForward);
+        assert_eq!(ids(&clean.rejected), Vec::new());
+        assert!(!clean.has_unapplied);
+
+        // Fast-forward admits selected_planning_pending, local_planning_unpublished,
+        // and active_run holds while still reporting has_unapplied = true for the
+        // in-transaction divergence check.
+        let ff_admitted_only =
+            select_pre_ref_rejected_tasks(&mixed[..4], PreRefTaskAdmission::FastForward);
+        assert_eq!(ids(&ff_admitted_only.rejected), Vec::new());
+        assert!(ff_admitted_only.has_unapplied);
+
+        // Resolution requires all tasks to apply, preserving storage order.
+        let resolution =
+            select_pre_ref_rejected_tasks(&mixed, PreRefTaskAdmission::RequireAllApplied);
+        assert!(resolution.has_unapplied);
+        assert_eq!(
+            ids(&resolution.rejected),
+            vec![
+                mixed[1].task,
+                mixed[2].task,
+                mixed[3].task,
+                mixed[4].task,
+                mixed[5].task,
+            ]
+        );
+
+        // Fast-forward rejects only unadmitted holds and refusals in storage order.
+        let fast_forward = select_pre_ref_rejected_tasks(&mixed, PreRefTaskAdmission::FastForward);
+        assert!(fast_forward.has_unapplied);
+        assert_eq!(
+            ids(&fast_forward.rejected),
+            vec![mixed[4].task, mixed[5].task]
+        );
+
+        // Ordinary merge (confirming_holds = None) still rejects active_run.
+        let merge_ordinary = select_pre_ref_rejected_tasks(
+            &mixed,
+            PreRefTaskAdmission::Merge {
+                confirming_holds: None,
+            },
+        );
+        assert_eq!(
+            ids(&merge_ordinary.rejected),
+            vec![mixed[3].task, mixed[4].task, mixed[5].task]
+        );
+
+        // Confirming merge admits only holds in the confirming set (plus selected_planning_pending).
+        let allowed = BTreeSet::from([mixed[3].task]);
+        let merge_confirming = select_pre_ref_rejected_tasks(
+            &mixed,
+            PreRefTaskAdmission::Merge {
+                confirming_holds: Some(&allowed),
+            },
+        );
+        assert_eq!(
+            ids(&merge_confirming.rejected),
+            vec![mixed[2].task, mixed[4].task, mixed[5].task]
+        );
     }
 
     #[test]
