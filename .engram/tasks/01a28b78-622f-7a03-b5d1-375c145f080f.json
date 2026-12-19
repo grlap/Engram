@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a28a15-d149-74a0-8835-21a2e3b3ca0f",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed and verified completed-task acceptance conflict identity, resolve/resume whole-pair choice verification, peer catch-up, and shared typed classification on origin/master b1318d8287ebb351c7f84dfdb037e3da20dc1eaf (installed build cc7937a324c57d1a066b3aba2df2d0f891ffb4a2b9778576cd896469ab85849e) with 3/3 independent acceptance evaluation pass.",
+    "completed_at": "2026-12-19T13:21:33.283991600Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

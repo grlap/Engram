@@ -1,0 +1,27 @@
+{
+  "id": "01a28ea5-97d2-7582-90e9-43a42070130d",
+  "external_ref": null,
+  "title": "Verify coexistence SQLite acceptance state before repeat no-op sync in completion_choice.rs",
+  "outcome": "Verify SQLite acceptance convergence before repeat no-op sync in coexisting_local_and_peer_facing_acceptance_refusals_settle_in_one_resolve without regressing store health checks.",
+  "acceptance": [
+    "Check SQLite acceptance convergence in coexisting_local_and_peer_facing_acceptance_refusals_settle_in_one_resolve immediately after each host's initial successful resolve/sync before assert_repeat_sync_is_noop, while preserving post-sync store health verification."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "task-sync",
+    "tests"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
