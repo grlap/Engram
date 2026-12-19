@@ -19,12 +19,19 @@
   ],
   "assigned_to": null,
   "deferred_until": null,
-  "lifecycle": "open",
+  "lifecycle": "completed",
   "parent_id": "01a28a15-d149-74a0-8835-21a2e3b3ca0f",
   "child_requirement": "required",
   "prerequisites": [],
   "blockers": [],
   "superseded_by": null,
   "disposal_reason": null,
-  "completion": null
+  "completion": {
+    "summary": "Landed and verified w-c15384d19623 at b41e7f8356ca1d02c3faf9a7d642a90286593f40 on origin/master (clean 1-file carry of reviewed 1fc39412 strictly in src/work_service/task_sync_completion.rs). Unified criteria/bindings comparisons across TaskDocument and ChoiceAcceptanceSummary via borrowed AcceptanceState, retired four duplicate helpers, pair-discarding verified_acceptance_pairs, temporary pair maps from_incoming/from_local, pair-typed verifiable_* maps, comp_from_incoming.clone(), duplicated a->merged diffing, and target_ids allocation while preserving every caller-specific lifecycle/identity/diagnostic rule. Passed Central focused preflight #114 (3/3), WinB FULL #295 test-7612ce29-1e27-4ce6-a66a-c1f56e6b120c (10/10, 0 changed-line Clippy warnings), Central release build e4bfbaaecd390e46ba1c27bad30ee6fc2055ba9da8764591513419b65bae7c3b (7/7 ready), aligned named-root lib gate 833a1e94a5284380aa1b4a7a69f32607 (3/3), and independent acceptance evaluation aa6b0aed30694580b821d30a535b9e23 (2/2 PASS).",
+    "completed_at": "2026-12-19T18:18:47.798440400Z",
+    "actor": {
+      "actor_id": "greg/gemini",
+      "actor_kind": "agent"
+    }
+  }
 }

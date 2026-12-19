@@ -1,0 +1,27 @@
+{
+  "id": "01a28f9f-8fc4-7ee1-b790-3889e8cc0748",
+  "external_ref": null,
+  "title": "Use non-monotonic task IDs in select_pre_ref_rejected_tasks unit test",
+  "outcome": "Make select_pre_ref_rejected_tasks_preserves_order_and_mode_rules verify storage order independently of ascending UUID ordering.",
+  "acceptance": [
+    "In select_pre_ref_rejected_tasks_preserves_order_and_mode_rules (src/work_service/task_sync_sync.rs), assign fixed non-monotonic UUIDs to at least two rows rejected by the same admission mode so an ascending-ID sort cannot pass the storage-order assertions."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 3,
+  "labels": [
+    "task-sync",
+    "tests"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
