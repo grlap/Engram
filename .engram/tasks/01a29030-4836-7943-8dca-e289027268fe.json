@@ -1,0 +1,28 @@
+{
+  "id": "01a29030-4836-7943-8dca-e289027268fe",
+  "external_ref": null,
+  "title": "Tighten three Low review assertions in ordinary sync CLI test snapshots",
+  "outcome": "Tighten three Low-severity assertions in tests/cli_integration/task_sync_cli/ordinary.rs without adding extra sync invocations.",
+  "acceptance": [
+    "In tests/cli_integration/task_sync_cli/ordinary.rs, restore claim-held title edit before release_restoration in check_cycle_beside_restoration, compare the full inline retry report against the metadata-only projection of private_rows in check_restored_dependencies, and verify private three-way comparison operands on reopen in one_command_resumes_text_conflict_after_checkout_ff_validation_and_remote_advance.",
+    "All affected tests in task_sync_cli::incremental::ordinary:: pass without adding extra sync invocations."
+  ],
+  "acceptance_bindings": [],
+  "evaluation_mode": null,
+  "kind": "chore",
+  "priority": 2,
+  "labels": [
+    "task-sync",
+    "test-speed"
+  ],
+  "assigned_to": null,
+  "deferred_until": null,
+  "lifecycle": "open",
+  "parent_id": null,
+  "child_requirement": "required",
+  "prerequisites": [],
+  "blockers": [],
+  "superseded_by": null,
+  "disposal_reason": null,
+  "completion": null
+}
